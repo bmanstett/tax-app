@@ -48,6 +48,24 @@ const App = (() => {
   function viewYear() { return viewYearState ?? clockYear(); }
   function pickYear(y) { viewYearState = Number(y) && Number(y) !== clockYear() ? Number(y) : null; }
 
+  /* A list keeps its Year filter through a reload (see UI.listView); the year in view doesn't,
+     and a link that opens another year (go's `year`) never told the lists. So the year the
+     lists were last drawn under is kept beside them, and a page drawn under another year
+     brings them along first: a list left on last year never sits under this year's totals.
+     (A list you set to some other year yourself is left alone, as the year menu leaves it.) */
+  const LIST_YEAR_KEY = "anstett_list_year";
+  let listYear = null;
+  function listsFollowYear() {
+    const now = viewYear();
+    let was = listYear;
+    if (was === null) { try { was = Number(sessionStorage.getItem(LIST_YEAR_KEY)) || null; } catch (e) { /* private mode: the lists weren't kept either */ } }
+    if (was !== now) {
+      if (was) UI.moveListYears(was, now);
+      try { sessionStorage.setItem(LIST_YEAR_KEY, String(now)); } catch (e) { /* memory only */ }
+    }
+    listYear = now;
+  }
+
   function yearsWithData() {
     const ys = new Set([viewYear(), clockYear()]), S = Store.state;
     for (const r of [...S.income, ...S.expenses, ...S.mileage]) ys.add(U.yearOf(r.date));
@@ -63,10 +81,10 @@ const App = (() => {
   function noticeNewYear() {
     const y = clockYear();
     if (y === shownYear) return;
-    if (viewYearState === null) {
-      UI.moveListYears(shownYear, y);
-      if (!rerenderIfIdle()) return;
-    }
+    if (viewYearState === null) UI.moveListYears(shownYear, y);
+    // (with another year picked too: the year menu on screen has to list the new year before
+    // the notice below points at it)
+    if (!rerenderIfIdle()) return;
     shownYear = y;
     pickYear(viewYearState);   // the year that was picked may be this one now
     UI.toast(viewYear() === y ? `📅 ${y} is here — every page now shows ${y}. Pick ${y - 1} from the year menu to finish last year.`
@@ -101,6 +119,7 @@ const App = (() => {
     const scroll = keepScroll ? { main: main.scrollTop, win: window.scrollY } : null;
     main.scrollTop = 0; window.scrollTo(0, 0);
     if (!keepScroll) UI.closeListPanels();   // a fresh page opens with its filter panels shut
+    listsFollowYear();
     const view = Views[currentRoute] || Views.dashboard;
     document.getElementById("mobile-title").textContent = view.title;
     try {
@@ -116,7 +135,7 @@ const App = (() => {
       const from = viewYear();
       pickYear(e.target.value);
       UI.moveListYears(from, viewYear());
-      render();
+      UI.keepTyped(render);   // (Home Office: its details aren't per year, and may be half typed)
     });
     refreshNav();
     if (scroll) { main.scrollTop = scroll.main; window.scrollTo(0, scroll.win); }

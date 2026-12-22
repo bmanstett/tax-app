@@ -82,7 +82,7 @@ const DataHealth = (() => {
     // a contractor's payments sit inside the contractor's own record
     if (type === "workOrder") for (const c of Store.all("contractor")) {
       if ((c.payments || []).some(p => p.workOrderId === r.id))
-        moves.push({ type: "contractor", rec: c, patch: { payments: c.payments.map(p => (p.workOrderId === r.id ? { ...p, workOrderId: to.id } : p)) } });
+        moves.push({ type: "contractor", rec: c, patch: { payments: c.payments.map(p => (p.workOrderId === r.id ? { ...p, workOrderId: to.id, updatedAt: U.nowISO() } : p)) } });
     }
     return moves;
   }
@@ -98,6 +98,9 @@ const DataHealth = (() => {
     if (type === "workOrder") {
       const order = SCHEMA.workOrderStatuses.map(s => s.value), ended = ["Loss", "Cancelled"];
       if (![from.status, to.status].some(s => ended.includes(s)) && order.indexOf(from.status) > order.indexOf(to.status)) out.status = from.status;
+      // "its money is in another income entry" (marked paid with "Log it as income" unticked) was
+      // said of this job: the kept copy takes it, unless it has income or such a note of its own
+      if (Number(from.incomeElsewhere) > 0 && !(Number(to.incomeElsewhere) > 0) && !WO.jobIncome(to).some(i => i.category !== Store.BONUS_CATEGORY)) out.incomeElsewhere = from.incomeElsewhere;
     }
     return out;
   }
@@ -121,6 +124,9 @@ const DataHealth = (() => {
       return false;
     }
     const fills = to ? fillsFor(type, from, to) : {};
+    // (said before the question, which promises they will be filled in)
+    const cantFill = `a locked tax year stops the ${name} you'd keep from taking over what this one has. Nothing was deleted. Unlock the year on the Taxes page first.`;
+    if (Object.keys(fills).length && !Store.canUpdate(type, to, fills)) { UI.toast(`This ${name} has details the other is missing, and ${cantFill}`, "error", 9000); return false; }
     const ok = await UI.confirm(`Delete this ${name}?`,
       `<strong>${esc(Store.labelFor(type, from))}</strong> will be removed.${linked ? ` What's linked to it (${esc(linked)}) moves to the one you keep.` : ""}${Object.keys(fills).some(k => k !== "status") ? " Anything the one you keep has blank is filled in from it." : ""}${fills.status ? ` The one you keep becomes <strong>${esc(fills.status)}</strong>, as this one is.` : ""} The deletion is recorded in the audit trail, and syncs to your other devices.`,
       { danger: true, confirmLabel: "Delete" });
@@ -130,7 +136,11 @@ const DataHealth = (() => {
     if (!gone) return true;
     if (to && !kept) { UI.toast("The other one of this pair is gone, so nothing was deleted", "error", 5000); return false; }
     const patch = kept ? fillsFor(type, gone, kept) : {};
-    if (kept && Object.keys(patch).length && Store.canUpdate(type, kept, patch)) Store.update(type, kept.id, patch); else delete patch.attachmentId;
+    // refused (a year was locked meanwhile): nothing is deleted, or what only this copy had would be gone
+    if (kept && Object.keys(patch).length && !(Store.canUpdate(type, kept, patch) && Store.update(type, kept.id, patch))) {
+      UI.toast(cantFill[0].toUpperCase() + cantFill.slice(1), "error", 9000);
+      return false;
+    }
     if (kept) linksOf(type, gone, kept).forEach(m => Store.update(m.type, m.rec.id, m.patch));
     if (!Store.remove(type, gone.id)) return false;
     // its receipt photo goes with it, unless the kept one has it now
@@ -142,6 +152,8 @@ const DataHealth = (() => {
       if (type === "invoice") Invoices.syncWorkOrder(Store.get("invoice", kept.id));   // the extra copy was all that was still owed: the job can close
     }
     UI.toast(`${TYPE_META[type].label} deleted${linked && kept ? `. ${linked} moved to the one you kept` : ""}`, "success", 4500);
+    // the entry that went may be what marked its invoice paid: ask, as deleting it on the Income page does
+    if (type === "income") await Invoices.incomeRemoved(gone.invoiceId);
     return true;
   }
 

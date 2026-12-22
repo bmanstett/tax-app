@@ -984,6 +984,9 @@ const Store = (() => {
       // every collection sync merges (the utility bills were missing from a list kept by hand here)
       for (const k of [...Object.values(SCHEMA.entities).map(e => e.store), "form1099s"])
         for (const r of (state[k] || [])) r.updatedAt = now;
+      // a contractor's payments are merged one by one, each by its own stamp (see Sync): a restored
+      // one has to outlast a later correction or delete of it, as the expense beside it does
+      for (const c of (state.contractors || [])) for (const p of (c.payments || [])) if (p && typeof p === "object") p.updatedAt = now;
       state.settingsUpdatedAt = now;
       state.homeOffice.updatedAt = now;
       if (state.settings.taxPlan) state.settings.taxPlan.updatedAt = now;   // it carries its own stamp (taxideas.js)

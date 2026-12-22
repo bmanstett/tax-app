@@ -155,6 +155,36 @@ const Sync = (() => {
     return JSON.stringify(o);
   }
 
+  /** A contractor's payments sit inside its record, so "the newer copy wins" dropped a payment
+      recorded on one device whenever the contractor had been changed on the other as well. The
+      winner keeps its own fields and its stamp; the payments are merged one by one: every payment
+      either copy holds, the later-corrected copy of one both hold, and none that was deleted
+      (paymentsGone: payment id → when it went) unless it was stamped after that, which is how a
+      restored backup brings it back (Store.importJSON), as it brings back any other deleted record.
+      Nothing is re-stamped (see syncOnce), and the winner comes back untouched when it already holds
+      all of it, so two devices with the same books read the same. A device still on a build without
+      this keeps its own copy on a tie, and uploads nothing for it. */
+  const goneOf = c => (c && c.paymentsGone && typeof c.paymentsGone === "object" && !Array.isArray(c.paymentsGone) ? c.paymentsGone : {});
+  function mergePayments(win, lose) {
+    const at = p => (p && p.updatedAt) || "";
+    const gone = { ...goneOf(lose) };   // the later note of the two, per payment
+    for (const [id, t] of Object.entries(goneOf(win))) if (!(gone[id] > t)) gone[id] = t;
+    const dead = p => typeof gone[p.id] === "string" && gone[p.id] >= at(p);
+    const theirs = new Map((lose.payments || []).filter(p => p && p.id).map(p => [p.id, p]));
+    const mine = new Set(), out = [];
+    for (const p of win.payments || []) {
+      if (!p || !p.id) { out.push(p); continue; }   // (never written by the app; kept as it is)
+      mine.add(p.id);
+      const q = theirs.get(p.id), pick = q && at(q) > at(p) ? q : p;
+      if (!dead(pick)) out.push(pick);
+    }
+    // only the other copy has these: by id, so every device lists them in the same order
+    out.push(...[...theirs.values()].filter(p => !mine.has(p.id) && !dead(p)).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)));
+    const had = win.payments || [], hadGone = goneOf(win), ids = Object.keys(gone).sort();
+    if (out.length === had.length && out.every((p, i) => p === had[i]) && ids.length === Object.keys(hadGone).length && ids.every(id => hadGone[id] === gone[id])) return win;
+    return { ...win, payments: out, ...(ids.length ? { paymentsGone: Object.fromEntries(ids.map(id => [id, gone[id]])) } : {}) };
+  }
+
   /** Merge remote state into local: newest edit wins per record; tombstones delete. */
   function mergeStates(local, remote) {
     const merged = U.clone(local);
@@ -173,7 +203,8 @@ const Sync = (() => {
       for (const r of (local[c] || [])) {
         seen.add(r.id);
         const rr = remoteById.get(r.id);
-        const pick = rr && recTime(rr) > recTime(r) ? rr : r;
+        const newer = rr && recTime(rr) > recTime(r) ? rr : r;
+        const pick = c === "contractors" && rr ? mergePayments(newer, newer === rr ? r : rr) : newer;
         const tb = tombs[r.id];
         if (tb && tb.at > recTime(pick)) continue; // deleted on some device after last edit
         out.push(pick);

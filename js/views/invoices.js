@@ -347,6 +347,11 @@ const Invoices = (() => {
     if (before.status === "Written Off") Object.assign(patch, NOT_WRITTEN_OFF);
     if (!log && !tie) Object.assign(patch, { incomeElsewhere: U.round2(Store.invoiceElsewhere(before) + amount + bonus), incomeElsewhereDate: date });
     const earlier = neverLogged(before), there = elsewhereOn(before);   // paid before today: not in your income · in it, elsewhere
+    // Nothing is logged now, so an earlier part that was never logged stays that way. The invoice's
+    // date is the only record of the day it came (the missing part is dated by it), so it keeps
+    // that day: December money must not turn up on next year's list. (This payment's own day is
+    // kept with "in another entry", above.)
+    if (!log && earlier > 0.005 && (earlierDate || before.paymentDate)) patch.paymentDate = earlierDate || before.paymentDate;
     const saved = Store.update("invoice", id, patch);
     if (!saved) return null;
     if (before.status === "Written Off") setBilled(saved, true);   // paid after all: what it billed was reimbursed
@@ -512,7 +517,15 @@ const Invoices = (() => {
       });
       return true;
     }
-    if (live.length) return false;
+    if (live.length) {
+      // Every live invoice is settled, or has nothing to pay. One saved without an amount can't take
+      // the payment: say so. (It was passed over without a word, the job went Paid with no income,
+      // and "Log its payment" did nothing however often it was tapped.)
+      const empty = live.find(i => i.status !== "Paid" && Store.invoiceTotal(i) <= 0.005);
+      if (empty && !live.some(i => Store.invoiceReceived(i) > 0.005) && !WO.jobIncome(w).length && !(Number(w.incomeElsewhere) > 0))
+        UI.toast(`${empty.invoiceNumber || "This job's invoice"} has no amount yet, so no payment could be recorded and no income is logged for ${w.woNumber || "this job"}. Open the invoice, enter what it billed, then tap “Record payment”.`, "error", 9000);
+      return false;
+    }
     // no invoice: what has come in so far, against the fee
     const got = WO.jobIncome(w).filter(i => !isBonus(i)), rest = WO.pendingFee(w);
     if ((got.length || Number(w.incomeElsewhere) > 0) && rest <= 0.005) return false;
@@ -652,21 +665,23 @@ const Invoices = (() => {
       was it never paid? */
   async function incomeRemoved(invoiceId) {
     const inv = invoiceId ? Store.get("invoice", invoiceId) : null;
-    if (!inv || !["Paid", "Partial"].includes(inv.status)) return;
+    // (a written-off one too: part of it had come in after all, and that entry is gone or smaller)
+    const lost = !!inv && inv.status === "Written Off";
+    if (!inv || !(lost || ["Paid", "Partial"].includes(inv.status))) return;
     const missing = neverLogged(inv);
     if (missing <= 0.005) return;
     const left = Math.max(U.round2(Store.invoiceReceived(inv) - missing), 0), esc = U.escapeHtml;
     const ok = await UI.confirm(`Is ${inv.invoiceNumber} unpaid, then?`,
       `<strong>${esc(inv.invoiceNumber)}</strong> still says ${esc(U.money(Store.invoiceReceived(inv)))} came in, but ${left ? `only ${esc(U.money(left))} is` : "nothing is"} logged as income for it now. ` +
       `If the money didn't come in, correct the invoice too. If it did, leave it and log the income again.`,
-      { confirmLabel: left ? `Lower it to ${U.money(left)}` : "Mark it unpaid" });
+      { confirmLabel: left ? `Lower it to ${U.money(left)}` : lost ? "It didn't come in" : "Mark it unpaid" });
     if (!ok) return;
     const saved = Store.update("invoice", inv.id, left
-      ? { status: "Partial", amountPaid: left, paymentDate: latest([...paymentsOn(inv), { date: elsewhereOn(inv) ? inv.incomeElsewhereDate : "" }]) }
-      : { status: "Sent", ...NOT_PAID });
+      ? { status: lost ? inv.status : "Partial", amountPaid: left, paymentDate: latest([...paymentsOn(inv), { date: elsewhereOn(inv) ? inv.incomeElsewhereDate : "" }]) }
+      : { status: lost ? inv.status : "Sent", ...NOT_PAID });
     if (!saved) { refused(inv); return; }
-    follow(inv, saved);
-    UI.toast(`${inv.invoiceNumber} → ${saved.status}`, "success");
+    if (lost) WO.moreLost(saved.workOrderId, missing);   // it stays written off, and that much of the job is a loss again
+    else { follow(inv, saved); UI.toast(`${inv.invoiceNumber} → ${saved.status}`, "success"); }
     App.rerender();
   }
 
@@ -794,7 +809,8 @@ const Invoices = (() => {
           vals.amountPaid = tot; paid = tot;
         }
         if (paid > 0.005 && paid < tot - 0.005 && ["Draft", "Sent", "Paid"].includes(vals.status)) vals.status = "Partial";
-        if (tot > 0 && paid >= tot - 0.005 && vals.status !== "Written Off") vals.status = "Paid";
+        // (a written-off one too, when this edit is what brings the money in: it was paid after all)
+        if (tot > 0 && paid >= tot - 0.005 && (vals.status !== "Written Off" || paid > had + 0.005)) vals.status = "Paid";
         if (paid <= 0.005 && vals.status === "Partial") vals.status = "Sent";
 
         // more than it billed: the extra is a bonus, which has its own box (as in Record payment)
@@ -841,6 +857,19 @@ const Invoices = (() => {
         if (!saved) return false;   // refused (a locked tax year — the notice says so): the form stays open with what was typed
         if (before && before.status !== saved.status && [before.status, saved.status].includes("Written Off")) setBilled(saved, saved.status !== "Written Off");
         follow(before, saved);
+        // part of a written-off invoice came in after all: its job lost that much less (as when the
+        // same money is logged on the Income page)
+        if (before && before.status === "Written Off" && saved.status === "Written Off" && came) WO.lessLost(saved.workOrderId, U.round2(paid - had));
+        // Its job or client was corrected: the income logged for it carries the old one (logIncome
+        // stamps both on each entry), and goes along. (It stayed on the old job: the right one looked
+        // paid with nothing received.) An entry in a locked year stays as filed.
+        for (const k of ["workOrderId", "clientId"]) {
+          if (!before || !before[k] || before[k] === saved[k]) continue;
+          incomeOn(saved).filter(i => i[k] === before[k]).forEach(i => {
+            const to = { [k]: saved[k] || "" };
+            if (Store.canUpdate("income", i, to)) Store.update("income", i.id, to);
+          });
+        }
         UI.toast((rec ? "Invoice updated" : `Invoice ${saved.invoiceNumber} added`) + moved, "success", moved ? 6000 : undefined);
         if (afterSave) afterSave(saved); else App.rerender();
         // the income side: log what came in (with any bonus), or take back what didn't

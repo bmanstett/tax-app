@@ -99,14 +99,14 @@ const OfficeBills = (() => {
         }
         if (!(rec ? Store.update("officeBill", rec.id, vals) : Store.add("officeBill", vals))) return false;   // refused (a locked tax year — the notice says so): the form stays open with what was typed
         UI.toast(rec ? "Utility bill updated" : "Utility bill added", "success");
-        App.rerender();
+        UI.keepTyped(App.rerender);   // (the home-office details above may be half typed)
       },
       deleteFn: async r => {
         // the record first: a locked year refuses, and then the bill's copy must stay
-        if (!Store.remove("officeBill", r.id)) { App.rerender(); return; }
+        if (!Store.remove("officeBill", r.id)) { UI.keepTyped(App.rerender); return; }
         if (r.attachmentId) await Store.Attachments.delete(r.attachmentId).catch(() => {});
         UI.toast("Utility bill deleted");
-        App.rerender();
+        UI.keepTyped(App.rerender);
       },
     });
   }
@@ -283,7 +283,8 @@ const Contractors = (() => {
       onSave: vals => {
         const rec = Store.get("contractor", c.id);
         if (!rec) { UI.toast("That contractor was deleted (possibly on your other device), so the payment wasn't saved", "error", 5500); return false; }
-        const payments = [...(rec.payments || []), { id: U.uid("cp"), ...vals }];
+        const pay = { id: U.uid("cp"), ...vals };
+        const payments = [...(rec.payments || []), pay];
         const patch = { payments };
         if (U.sum(payments.filter(p => U.yearOf(p.date) === U.yearOf(vals.date)), p => p.amount) >= SCHEMA.nec1099Threshold(U.yearOf(vals.date))) patch.may1099 = true;
         // the expense first, so it flows to the Schedule C organizer. A locked tax year refuses it
@@ -298,9 +299,75 @@ const Contractors = (() => {
           notes: "Auto-created from contractor payment.",
         });
         if (!exp) return false;
+        pay.expenseId = exp.id;   // correcting or deleting the payment takes its expense along
         Store.update("contractor", c.id, patch);
         UI.toast("Payment recorded (expense entry auto-created)", "success");
         App.rerender();
+      },
+    });
+  }
+
+  /** The expense entry a payment made when it was recorded. Payments from before they kept the
+      link are matched to the entry that was auto-created for them (same day, amount and payee,
+      and no other payment's), when there is one. */
+  function expenseOf(c, pay) {
+    if (pay.expenseId) return Store.get("expense", pay.expenseId) || null;
+    const taken = new Set(Store.all("contractor").flatMap(x => (x.payments || []).map(p => p.expenseId)).filter(Boolean));
+    const fits = Store.all("expense").filter(e => !taken.has(e.id) && e.notes === "Auto-created from contractor payment." && e.date === pay.date &&
+      Math.abs((Number(e.amount) || 0) - (Number(pay.amount) || 0)) < 0.005 && [c.businessName, c.name].filter(Boolean).includes(e.vendor));
+    const sameJob = fits.filter(e => (e.workOrderId || "") === (pay.workOrderId || ""));
+    return (sameJob.length ? sameJob : fits.length === 1 ? fits : [])[0] || null;
+  }
+
+  /** Correct or delete a payment (a typo used to stay in the contractor's total for good). Its
+      expense entry goes along, and a locked tax year keeps both as filed. A deleted payment is
+      remembered with the time it went (paymentsGone), so a sync with a device that still has it
+      doesn't bring it back; a corrected one carries the time, so the correction wins there. */
+  function editPayment(c, payId, { after } = {}) {
+    const now = () => { const rec = Store.get("contractor", c.id); return { rec, pay: rec && (rec.payments || []).find(p => p.id === payId) }; };
+    const first = now().pay;
+    if (!first) return;
+    const lockedYear = (...days) => days.map(U.yearOf).find(y => y && Store.isYearLocked(y));
+    const refuse = y => { UI.toast(`Tax year ${y} is locked. Unlock it on the Taxes page to change this payment.`, "error", 5500); return false; };
+    const reaches = pays => Object.entries(U.groupBy(pays, p => U.yearOf(p.date))).some(([y, ps]) => U.sum(ps, p => p.amount) >= SCHEMA.nec1099Threshold(y));
+    // the "possible 1099" tick follows the totals, as it does when a payment is recorded
+    const flag = (rec, payments) => (reaches(payments) ? { may1099: true } : reaches(rec.payments || []) ? { may1099: false } : {});
+    const gone = () => { UI.toast("That payment is gone (possibly deleted on your other device), so nothing was changed", "error", 5500); return false; };
+    UI.openForm("contractorPayment", first, {
+      title: `Payment to ${c.name}`, label: "contractor payment",
+      onSave: vals => {
+        const { rec, pay } = now();
+        if (!pay) return gone();
+        const y = lockedYear(pay.date, vals.date);
+        if (y) return refuse(y);
+        const exp = expenseOf(rec, pay), purpose = n => n || `Subcontracted services — ${rec.name}`;
+        // the expense first: refused there, the payment stays as it was
+        if (exp && !Store.update("expense", exp.id, {
+          date: vals.date, amount: vals.amount, paymentMethod: vals.paymentMethod || "", workOrderId: vals.workOrderId || "",
+          clientId: (Store.get("workOrder", vals.workOrderId) || {}).clientId || (vals.workOrderId === pay.workOrderId ? exp.clientId || "" : ""),
+          ...(exp.businessPurpose === purpose(pay.notes) ? { businessPurpose: purpose(vals.notes) } : {}),
+        })) return false;
+        const payments = rec.payments.map(p => (p.id === payId ? { ...p, ...vals, ...(exp ? { expenseId: exp.id } : {}), updatedAt: U.nowISO() } : p));
+        if (!Store.update("contractor", rec.id, { payments, ...flag(rec, payments) })) return false;
+        UI.toast(exp ? "Payment and its expense entry updated" : "Payment updated. Its expense entry is separate: correct it on the Expenses page too", "success", exp ? 2600 : 6500);
+        App.rerender();
+        if (after) after();
+      },
+      deleteNote: () => { const { rec, pay } = now(); return pay && expenseOf(rec, pay) ? "Its expense entry on the Expenses page is deleted with it." : "Its expense entry is separate: delete that one on the Expenses page too."; },
+      deleteFn: async () => {
+        const { rec, pay } = now();
+        if (!pay) { gone(); return; }
+        const y = lockedYear(pay.date);
+        if (y) { refuse(y); return; }
+        const exp = expenseOf(rec, pay);
+        if (exp && !Store.remove("expense", exp.id)) return;
+        if (exp && exp.attachmentId && !Store.all("receipt").some(x => x.attachmentId === exp.attachmentId)) await Store.Attachments.delete(exp.attachmentId).catch(() => {});
+        const payments = rec.payments.filter(p => p.id !== payId);
+        const went = { ...(rec.paymentsGone && !Array.isArray(rec.paymentsGone) ? rec.paymentsGone : {}), [payId]: U.nowISO() };
+        Store.update("contractor", rec.id, { payments, paymentsGone: Object.fromEntries(Object.keys(went).sort().map(k => [k, went[k]])), ...flag(rec, payments) });
+        UI.toast(exp ? "Payment and its expense entry deleted" : "Payment deleted. Its expense entry is separate: delete it on the Expenses page too", "default", exp ? 2600 : 6500);
+        App.rerender();
+        if (after) after();
       },
     });
   }
@@ -328,15 +395,28 @@ const Contractors = (() => {
           ["Possible 1099 required", c.may1099 ? UI.badge("Yes — CPA review", "amber") : "Not flagged"],
           c.notes ? ["Notes", U.escapeHtml(c.notes).replace(/\n/g, "<br>")] : null,
         ])}
-        ${pays.length ? `<h3 style="font-size:13px;margin:16px 0 6px;color:var(--accent-strong);text-transform:uppercase">Payments</h3>
-          ${pays.map(p => `<div class="score-line"><span>${U.fmtDate(p.date)} · ${U.escapeHtml(p.paymentMethod || "")} ${p.workOrderId ? "· " + U.escapeHtml(Store.woLabel(p.workOrderId)) : ""} ${p.notes ? "· " + U.escapeHtml(U.truncate(p.notes, 30)) : ""}</span><span><strong>${U.money(p.amount)}</strong></span></div>`).join("")}` : ""}`,
+        ${pays.length ? `<h3 style="font-size:13px;margin:16px 0 2px;color:var(--accent-strong);text-transform:uppercase">Payments</h3>
+          <div style="font-size:11.5px;color:var(--text-3);margin-bottom:6px">Tap a payment to correct or delete it.</div>
+          ${pays.map(p => {
+            const about = [U.fmtDate(p.date), p.paymentMethod, p.workOrderId && Store.woLabel(p.workOrderId), p.notes && U.truncate(p.notes, 30)]
+              .filter(Boolean).map(s => U.escapeHtml(s)).join(" · ");
+            return p.id
+              ? `<div class="score-line pay-row" data-cp="${U.escapeHtml(p.id)}" role="button" tabindex="0" title="Correct or delete this payment"><span>${about}</span><span><strong>${U.money(p.amount)}</strong><span class="pay-row-go" aria-hidden="true">›</span></span></div>`
+              : `<div class="score-line"><span>${about}</span><span><strong>${U.money(p.amount)}</strong></span></div>`;
+          }).join("")}` : ""}`,
       footer: `<button class="btn" id="ct-close">Close</button>`,
     });
     m.footerEl.querySelector("#ct-close").addEventListener("click", () => m.close());
     m.body.querySelector("#ct-edit").addEventListener("click", () => { m.close(); openEditor(c); });
     m.body.querySelector("#ct-pay").addEventListener("click", () => { m.close(); addPayment(c); });
+    // (the form opens over this page: Cancel comes back to it, a change redraws it)
+    const correct = row => editPayment(c, row.getAttribute("data-cp"), { after: () => { m.close(); const nc = Store.get("contractor", c.id); if (nc) openDetail(nc); } });
+    m.body.querySelectorAll("[data-cp]").forEach(row => {
+      row.addEventListener("click", () => correct(row));
+      row.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); correct(row); } });
+    });
   }
-  return { openEditor, openDetail, addPayment, paidYtd };
+  return { openEditor, openDetail, addPayment, editPayment, paidYtd };
 })();
 
 Views.contractors = {

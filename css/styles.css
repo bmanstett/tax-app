@@ -427,6 +427,12 @@ table.data-table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .score-line .ok { color: var(--green); font-weight: 700; }
 .score-line .bad { color: var(--red); font-weight: 700; }
 .score-line .warn { color: var(--amber); font-weight: 700; }
+/* a contractor's payment: a row to tap (correct or delete it), tall enough for a thumb */
+.score-line.pay-row { align-items: center; min-height: 44px; margin: 0 -8px; padding: 6px 8px; border-radius: 8px; cursor: pointer; }
+.score-line.pay-row:hover { background: var(--bg-hover); }
+.score-line.pay-row:active { background: var(--accent-soft); }
+.score-line.pay-row > span:last-child { white-space: nowrap; }
+.pay-row-go { margin-left: 8px; color: var(--text-3); font-size: 16px; line-height: 1; }
 
 /* ===== Detail view ===== */
 .detail-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 3px 20px; }
@@ -825,15 +831,24 @@ table.data-table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .seg button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 /* ===== Income Map =====
-   One colour carries the data (the circles and the bars beside them); the map underneath is
-   toned down so it stays background. Both pairs pass 3:1 against their map and 4.5:1 for the
-   text inside. */
-.imap-layout {
+   One colour carries the data (the circles, the county shading and the bars beside them); the
+   map underneath is toned down so it stays background. Both pairs pass 3:1 against their map
+   and 4.5:1 for the text inside. --area, --ring and --halo are "r,g,b": the drawn layer mixes
+   its own see-through shades from them. */
+.imap-stage {
   --dot: #0369a1; --dot-text: #fff; --dot-ring: #fff; --map-bg: #e9e6df;
-  display: grid; grid-template-columns: minmax(0, 1.9fr) minmax(260px, 1fr); gap: 16px; align-items: start;
+  --area: 3,105,161; --ring: 30,41,59; --halo: 255,255,255;
 }
-[data-theme="dark"] .imap-layout { --dot: #0ea5e9; --dot-text: #06121f; --dot-ring: #0b1220; --map-bg: #1a212e; }
-.imap-bar { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+[data-theme="dark"] .imap-stage {
+  --dot: #0ea5e9; --dot-text: #06121f; --dot-ring: #0b1220; --map-bg: #1a212e;
+  --area: 56,189,248; --ring: 226,232,240; --halo: 11,18,32;
+}
+.imap-layout { display: grid; grid-template-columns: minmax(0, 1.9fr) minmax(260px, 1fr); gap: 16px; align-items: start; }
+.imap-side { min-width: 0; }
+.imap-side > .card { margin-bottom: 16px; }
+.imap-bar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+select.imap-only { max-width: 100%; min-height: 36px; padding-right: 28px; font-size: 13px; font-weight: 600; }
+.imap-done { display: none; margin-left: auto; min-height: 36px; }
 .imap-lead { margin: 0 0 14px; font-size: 15px; line-height: 1.5; max-width: 72ch; }
 .imap-lead span { color: var(--text-2); }
 .imap-panel { padding: 0; overflow: hidden; }
@@ -844,33 +859,53 @@ table.data-table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
   touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
 }
 .imap.dragging { cursor: grabbing; }
-.imap-tiles, .imap-marks { position: absolute; inset: 0; overflow: hidden; z-index: 0; }   /* each its own stack: tiles never cover circles */
+/* each its own stack, in this order: the map picture, the shaded counties and rings, the circles */
+.imap-tiles, .imap-areas, .imap-marks { position: absolute; inset: 0; z-index: 0; }
+.imap-tiles, .imap-marks { overflow: hidden; }
+.imap-areas { width: 100%; height: 100%; pointer-events: none; }
 .imap-tiles img {
   position: absolute; left: 0; top: 0; max-width: none; pointer-events: none; opacity: 0; transition: opacity .15s;
-  filter: saturate(.5) brightness(1.04) contrast(.94);
+  filter: saturate(.45) brightness(1.05) contrast(.92);
 }
 .imap-tiles img.on { opacity: 1; }
-[data-theme="dark"] .imap-tiles img { filter: invert(1) hue-rotate(180deg) saturate(.45) brightness(.86) contrast(.86); }
+[data-theme="dark"] .imap-tiles img { filter: invert(1) hue-rotate(180deg) saturate(.4) brightness(.92) contrast(.84); }
 .imap-dot {
   position: absolute; left: 0; top: 0; box-sizing: border-box; display: grid; place-items: center; padding: 0;
   border-radius: 50%; border: 2px solid var(--dot-ring); background: var(--dot); color: var(--dot-text);
-  font: 700 12px/1 var(--font); cursor: pointer; opacity: .93; -webkit-tap-highlight-color: transparent;
+  font: 700 12px/1 var(--font); cursor: pointer; opacity: .94; -webkit-tap-highlight-color: transparent;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, .35);
 }
 .imap-dot[hidden] { display: none; }
 .imap-dot::after { content: ""; position: absolute; inset: -9px; border-radius: 50%; }   /* easier to hit than to see */
+.imap-dot.many { box-shadow: 0 0 0 4px rgba(var(--area), .3), 0 1px 4px rgba(15, 23, 42, .35); }   /* several jobs in one: a soft ring round it */
 .imap-dot:hover { opacity: 1; z-index: 1; }
 .imap-dot:focus-visible, .imap-dot.on { outline: none; opacity: 1; z-index: 2; box-shadow: 0 0 0 3px var(--text); }
-.imap-office {
-  position: absolute; left: 0; top: 0; width: 26px; height: 26px; display: grid; place-items: center; pointer-events: none;
+.imap-office {   /* a pin over the circles: its tip is the spot, so a circle on the same spot keeps its number readable */
+  position: absolute; left: 0; top: 0; z-index: 3; width: 26px; height: 26px; display: grid; place-items: center; pointer-events: none;
   border-radius: 8px; background: var(--bg-elev); border: 1px solid var(--border-strong); font-size: 14px; box-shadow: var(--shadow-sm);
+}
+.imap-office::after {
+  content: ""; position: absolute; left: 50%; bottom: -5px; width: 8px; height: 8px; margin-left: -4px;
+  background: var(--bg-elev); border: solid var(--border-strong); border-width: 0 1px 1px 0; transform: rotate(45deg);
 }
 .imap-ctl { position: absolute; top: 10px; right: 10px; z-index: 3; display: flex; flex-direction: column; gap: 6px; }
 .imap-ctl button {
-  width: 38px; height: 38px; border-radius: 10px; border: 1px solid var(--border-strong); background: var(--bg-elev);
+  width: 38px; height: 38px; display: grid; place-items: center; padding: 0; border-radius: 10px;
+  border: 1px solid var(--border-strong); background: var(--bg-elev);
   color: var(--text); font-size: 19px; line-height: 1; cursor: pointer; box-shadow: var(--shadow-sm);
 }
+.imap-ctl-left { right: auto; left: 10px; }
+.imap-ctl button[hidden] { display: none; }
+.imap-ctl button svg { display: block; width: 18px; height: 18px; }
 .imap-ctl button:hover { border-color: var(--accent); }
+.imap-ctl button[aria-pressed="true"] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent), var(--shadow-sm); color: var(--accent-strong); }
+[data-theme="dark"] .imap-ctl button[aria-pressed="true"] { color: #7dd3fc; }
 .imap-ctl button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.imap-tip {
+  position: absolute; left: 0; top: 0; z-index: 3; max-width: min(300px, calc(100% - 8px)); padding: 6px 10px; border-radius: 7px;
+  font-size: 12px; line-height: 1.35; color: #fff; background: #0f172a; box-shadow: var(--shadow-lg); pointer-events: none;
+}
+.imap-tip[hidden] { display: none; }
 .imap-credit {   /* on the left: the round + button floats over the right corner */
   position: absolute; left: 0; bottom: 0; z-index: 3; padding: 2px 7px; border-radius: 0 6px 0 0;
   font-size: 10.5px; color: #334155; background: rgba(255, 255, 255, .82); text-decoration: none;
@@ -885,14 +920,16 @@ table.data-table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .imap-offline[hidden] { display: none; }
 .imap-card {
   position: absolute; z-index: 4; left: 10px; bottom: 27px; width: min(350px, calc(100% - 20px)); max-height: calc(100% - 90px);
-  display: flex; flex-direction: column; gap: 8px; padding: 11px 13px; cursor: default;
+  display: flex; flex-direction: column; gap: 8px; padding: 11px 13px; overflow: hidden; cursor: default;
   background: var(--bg-elev); border: 1px solid var(--border-strong); border-radius: var(--radius); box-shadow: var(--shadow-lg);
 }
+.imap-card > * { flex: none; }
+.imap-card > .imap-card-list { flex: 0 1 auto; }
 .imap-card[hidden] { display: none; }
 .imap-card-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
 .imap-card-top strong { display: block; font-size: 14px; }
 .imap-card-top span { font-size: 12.5px; color: var(--text-2); }
-.imap-card-list { overflow-y: auto; min-height: 60px; max-height: 190px; overscroll-behavior: contain; touch-action: pan-y; -webkit-overflow-scrolling: touch; }
+.imap-card-list { overflow-y: auto; min-height: 56px; max-height: 190px; overscroll-behavior: contain; touch-action: pan-y; -webkit-overflow-scrolling: touch; }
 .imap-card-list button, .imap-off {
   display: flex; justify-content: space-between; align-items: center; gap: 10px; width: 100%; padding: 8px 6px;
   border: 0; border-top: 1px solid var(--border); background: none; color: var(--text); font: inherit; font-size: 13px;
@@ -903,28 +940,67 @@ table.data-table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .imap-card-list small, .imap-off small { display: block; font-size: 11.5px; color: var(--text-2); overflow-wrap: anywhere; }
 .imap-foot { padding: 11px 15px 13px; }
 .imap-key { font-size: 12.5px; line-height: 1.5; color: var(--text-2); }
+/* what the marks mean, each with a small sample of itself */
+.imap-legend { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 12.5px; color: var(--text-2); }
+.imap-legend:not(:empty) { margin-bottom: 7px; }
+.imap-legend > span { display: inline-flex; align-items: center; gap: 7px; }
+.imap-legend i { display: inline-block; flex: none; }
+.imap-lg-dot { width: 13px; height: 13px; border-radius: 50%; background: var(--dot); border: 2px solid var(--dot-ring); box-shadow: 0 0 0 1px var(--border-strong); }
+.imap-lg-ramp { width: 36px; height: 12px; border-radius: 3px; border: 1px solid rgba(var(--area), .5); background: linear-gradient(90deg, rgba(var(--area), .07), rgba(var(--area), .47)); }
+.imap-lg-ring { width: 14px; height: 14px; border-radius: 50%; border: 1.5px dashed rgba(var(--ring), .7); }
 #imap-progress { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 13px; font-weight: 600; }
 #imap-progress:not(:empty) { margin-bottom: 8px; }
 #imap-progress .imap-track { flex: 1 1 120px; margin: 0; }
 .imap-track { display: block; height: 6px; margin-top: 5px; border-radius: 99px; background: var(--bg-sunken); overflow: hidden; }
 .imap-track > span { display: block; height: 100%; border-radius: 0 99px 99px 0; background: var(--dot, var(--accent)); }
 .imap-area {
-  display: block; width: 100%; padding: 8px 6px; border: 0; border-radius: 8px; background: none; color: var(--text);
+  display: block; width: 100%; padding: 8px; border: 0; border-radius: 8px; background: none; color: var(--text);
   font: inherit; font-size: 13.5px; text-align: left; cursor: pointer;
 }
-.imap-area:hover { background: var(--bg-hover); }
+.imap-side .imap-area { width: calc(100% + 16px); margin: 0 -8px; }   /* its words line up with the card's title */
+.imap-area:hover, .imap-area.hover { background: var(--bg-hover); }
+.imap-area.on { background: var(--accent-soft); }
 .imap-area:focus-visible, .imap-off:focus-visible, .imap-card-list button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .imap-area-top { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
 .imap-area-top > span:first-child { font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+.imap-area-top i { display: inline-block; min-width: 1.45em; font-style: normal; font-weight: 700; color: var(--text-2); font-variant-numeric: tabular-nums; }
 .imap-area-top > span:last-child { flex: none; font-weight: 700; font-variant-numeric: tabular-nums; }
 .imap-area small { font-size: 12px; font-weight: 400; color: var(--text-2); }
+.imap-area-sub { display: block; margin-top: 4px; font-size: 12px; color: var(--text-2); }
+.imap-half { display: flex; align-items: center; gap: 8px; margin: 3px 0; font-size: 11.5px; font-weight: 600; color: var(--text-2); white-space: nowrap; }
+.imap-half::before, .imap-half::after { content: ""; flex: 1; min-width: 8px; height: 1px; background: var(--border-strong); }
+.imap-far-note { margin: 10px 0 0; font-size: 12px; line-height: 1.5; color: var(--text-2); }
+.imap-link { padding: 0; border: 0; background: none; color: var(--accent-strong); font: inherit; text-align: left; text-decoration: underline; cursor: pointer; }
+[data-theme="dark"] .imap-link { color: #7dd3fc; }
+.imap-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 #imap-missing > .card { margin-top: 16px; }
 .imap-privacy { margin: 14px 2px 0; font-size: 12px; line-height: 1.5; color: var(--text-2); max-width: 80ch; }
+/* full screen: the choices, the map and its key take the whole window; the rest of the page waits underneath */
+.imap-stage.full {
+  position: fixed; inset: 0; z-index: 58; display: flex; flex-direction: column; gap: 8px; background: var(--bg);
+  padding: calc(8px + env(safe-area-inset-top, 0px)) calc(8px + env(safe-area-inset-right, 0px)) calc(8px + var(--safe-bottom)) calc(8px + env(safe-area-inset-left, 0px));
+}
+.imap-stage.full .imap-bar { margin: 0; }
+.imap-stage.full .imap-done { display: inline-flex; }
+.imap-stage.full .imap-lead, .imap-stage.full .imap-side, .imap-stage.full .imap-key { display: none; }
+.imap-stage.full .imap-layout { flex: 1; min-height: 0; display: flex; align-items: stretch; }
+.imap-stage.full .imap-panel { flex: 1; min-width: 0; display: flex; flex-direction: column; margin: 0; }
+.imap-stage.full .imap { flex: 1; height: auto; min-height: 0; touch-action: none; }
+.imap-stage.full .imap-foot { padding: 8px 12px 9px; }
+.imap-stage.full .imap-legend:not(:empty) { margin-bottom: 0; }
+body.imap-full { overflow: hidden; }
+/* a map no wider than its card: a shorter list, so the place it is about still shows above it */
+@media (max-width: 1250px) { .imap-card-list { max-height: 128px; } }
+/* a phone: the card takes a little over the lower half at most, so two jobs show at a time and the
+   place it is about still shows above it. (It reaches up over the rings button, which is back
+   as soon as the card closes; the zoom buttons stay clear.) */
+@media (max-width: 480px) { .imap-card { max-height: 58%; } }
+body.imap-full .fab { display: none; }
 @media (max-width: 900px) {
   .imap-layout { grid-template-columns: minmax(0, 1fr); }
   .imap { height: min(54vh, 480px); min-height: 300px; }
   .imap-ctl button { width: 42px; height: 42px; }
-  .seg button { min-height: 42px; }
+  .seg button, select.imap-only, .imap-done { min-height: 42px; }
 }
 /* a phone on its side: the map leaves room to scroll past it, and an up-or-down swipe on it scrolls the page */
 @media (orientation: landscape) and (max-height: 480px) {

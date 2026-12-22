@@ -37,7 +37,7 @@ const Income = (() => {
         const ok = Store.remove("income", r.id);
         if (ok) UI.toast("Income deleted");
         App.rerender();
-        if (ok) Invoices.incomeRemoved(gone.invoiceId);
+        if (ok) { Invoices.incomeRemoved(gone.invoiceId); WO.incomeLeftJob(gone); }   // (a job marked as a loss lost that much after all)
       },
     });
 
@@ -48,6 +48,8 @@ const Income = (() => {
       Invoices.followIncome(saved.invoiceId, { method: saved.paymentMethod, entry: saved, was });
       App.rerender();
       if (!saved.invoiceId) setTimeout(() => WO.incomeForJob(saved, was), 0);   // no invoice to follow it: the job itself may be paid now
+      // it was logged on a job directly, and has left it (for another job, or onto an invoice)
+      if (was && was.workOrderId && !was.invoiceId && (saved.invoiceId || saved.workOrderId !== was.workOrderId)) setTimeout(() => WO.incomeLeftJob(was), 0);
       // it was taken off an invoice, or lowered: does that invoice still say the money came in?
       const left = was && was.invoiceId;
       if (left && (left !== saved.invoiceId || (Number(saved.amount) || 0) < (Number(was.amount) || 0)))
@@ -182,7 +184,7 @@ Views.income = {
     const d = Store.yearData(year);
     const total = U.sum(d.income, i => i.amount);
     const t99 = U.sum(d.income.filter(i => i.is1099), i => i.amount);
-    const unlinked = d.income.filter(i => !i.invoiceId && !i.clientId).length;
+    const unlinked = d.income.filter(i => !i.invoiceId && !i.is1099 && !i.clientId).length;   // the same test as the Flag filter below and the dashboard's check
     const st = Store.stateIncomeSummary(year);
 
     el.innerHTML = UI.pageHeader("Income", "Every dollar in, counted in the year it was received — whenever the work was done or billed.",
