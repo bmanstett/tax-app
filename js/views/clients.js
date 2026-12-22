@@ -18,7 +18,8 @@ const Clients = (() => {
     const wos = S.workOrders.filter(w => w.clientId === c.id);
     const open = wos.filter(w => SCHEMA.woOpenStatuses.includes(w.status) || ["Submitted", "Invoiced"].includes(w.status));
     const closed = wos.filter(w => ["Paid", "Closed"].includes(w.status));
-    const incomeAll = S.income.filter(i => i.clientId === c.id);
+    const lost = wos.filter(w => w.status === "Loss");   // done for this client and never paid
+    const incomeAll = S.income.filter(i => Store.received(i) && Store.incomeClientId(i) === c.id);
     const incomeYr = incomeAll.filter(i => U.yearOf(i.date) === Number(year));
     const invs = S.invoices.filter(i => i.clientId === c.id);
     const outstanding = invs.filter(i => ["Sent", "Partial", "Overdue"].includes(i.status) && Store.invoiceBalance(i) > 0.005);
@@ -26,13 +27,14 @@ const Clients = (() => {
     const payTimes = invs.filter(i => i.status === "Paid" && i.invoiceDate && i.paymentDate)
       .map(i => U.daysBetween(i.invoiceDate, i.paymentDate)).filter(x => x != null && x >= 0);
     const avgPay = payTimes.length ? Math.round(U.sum(payTimes) / payTimes.length) : null;
-    // profitability: income minus costs linked to this client's jobs
-    const costs = U.sum(S.expenses.filter(e => e.clientId === c.id && !(e.reimbursable && e.reimbursed)), e => e.amount) +
-      U.sum(S.mileage.filter(m => m.clientId === c.id && !(m.reimbursable && m.reimbursed)), Store.tripDeduction);
+    // profitability: income minus what its jobs cost, counted the way a job's own profit is
+    // (WO.jobFinancials): what the client paid back is in the income, so the cost counts too
+    const theirs = r => (r.clientId || (Store.get("workOrder", r.workOrderId) || {}).clientId) === c.id;
+    const costs = U.sum(S.expenses.filter(theirs), e => e.amount) + U.sum(S.mileage.filter(theirs), Store.tripDeduction);
     const profit = U.round2(U.sum(incomeAll, i => i.amount) - costs);
     const hours = U.sum(wos, w => Number(w.actualHours) || 0);
     return {
-      open: open.length, closed: closed.length,
+      open: open.length, closed: closed.length, lost: lost.length, lostAmount: U.sum(lost, w => w.lossAmount),
       totalIncome: U.sum(incomeAll, i => i.amount), yearIncome: U.sum(incomeYr, i => i.amount),
       outstanding: U.sum(outstanding, Store.invoiceBalance), outstandingCount: outstanding.length,
       avgPay, profit, ehr: hours > 0 ? U.round2(profit / hours) : null,
@@ -52,12 +54,11 @@ const Clients = (() => {
   function openEditor(rec) {
     UI.openForm("client", rec, {
       onSave: vals => {
-        if (rec) Store.update("client", rec.id, vals);
-        else Store.add("client", vals);
+        if (!(rec ? Store.update("client", rec.id, vals) : Store.add("client", vals))) return false;
         UI.toast(rec ? "Client updated" : "Client added", "success");
         App.rerender();
       },
-      deleteFn: r => { Store.remove("client", r.id); UI.toast("Client deleted"); App.rerender(); },
+      deleteFn: r => { if (Store.remove("client", r.id)) UI.toast("Client deleted"); App.rerender(); },
     });
   }
 
@@ -86,6 +87,7 @@ const Clients = (() => {
           ${UI.statCard({ label: "Est. profitability", value: U.money(st.profit, { cents: false }), sub: st.ehr != null ? `≈ ${U.money(st.ehr, { cents: false })}/hr effective` : "", color: "accent" })}
           ${UI.statCard({ label: "Avg. payment time", value: st.avgPay != null ? `${st.avgPay}d` : "—", color: st.avgPay > 45 ? "red" : "teal" })}
           ${UI.statCard({ label: "Work orders", value: `${st.open} open`, sub: `${st.closed} closed` })}
+          ${st.lost ? UI.statCard({ label: "Work not paid", value: U.money(st.lostAmount, { cents: false }), sub: `${st.lost} job${st.lost > 1 ? "s" : ""} marked as a loss`, color: "red" }) : ""}
         </div>
         ${UI.detailGrid([
           ["Contact", U.escapeHtml(c.contactName || "")],
@@ -128,7 +130,7 @@ Views.clients = {
   render(el) {
     const year = App.viewYear();
     el.innerHTML = UI.pageHeader("Clients", "Carriers, adjusting firms, attorneys, and other payers.",
-      `<button class="btn btn-primary" id="cl-add">＋ New Client</button>`) +
+      `${App.yearPickerHtml()}<button class="btn btn-primary" id="cl-add">＋ New Client</button>`) +
       `<div id="cl-list"></div>`;
     el.querySelector("#cl-add").addEventListener("click", () => Clients.openEditor(null));
 
@@ -161,6 +163,7 @@ Views.clients = {
           <div class="record-card-meta">
             ${s.open ? UI.badge(`${s.open} open WO`, "blue") : ""}
             ${s.outstanding ? UI.badge(`${U.money(s.outstanding, { cents: false })} owed`, "amber") : ""}
+            ${s.lost ? UI.badge(`${s.lost} not paid`, "red") : ""}
             ${UI.badge(r.label, r.color)}
           </div>
         </div>`;

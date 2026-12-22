@@ -33,6 +33,7 @@ const Alerts = (() => {
     const incList = flag => ({ "inc-list": { filters: { yr, flag } } });
     const woList = flag => ({ "wo-list": { filters: { flag } } });
     const invList = status => ({ "inv-list": { filters: { status } } });
+    const today = U.todayISO(), thisYear = new Date().getFullYear();
 
     /* --- Expenses --- */
     push({
@@ -67,7 +68,7 @@ const Alerts = (() => {
       id: "exp-reimb-unbilled", icon: "↩️", route: "expenses", severity: "warn", weight: 2,
       title: "Reimbursable expenses not yet reimbursed",
       sub: "Add them to an invoice so you don't eat the cost",
-      items: d.expenses.filter(e => e.reimbursable && !e.reimbursed),
+      items: d.expenses.filter(Store.awaitsBilling),
       list: expList("reimb"),
     });
     const threshold = Number(S.settings.largeExpenseThreshold) || 2500;
@@ -79,9 +80,9 @@ const Alerts = (() => {
       list: expList("large"),
     });
     push({
-      id: "exp-double-dip", icon: "⚠️", route: "expenses", severity: "warn", weight: 2,
-      title: "Reimbursed expenses still marked deductible",
-      sub: "Deducting a reimbursed expense can double-count — CPA review",
+      id: "exp-double-dip", icon: "⚖️", route: "expenses", severity: "info", weight: 1,
+      title: "Costs clients reimbursed — how to deduct them is your CPA's call",
+      sub: "What the client pays back is in your gross income in the year their invoice is paid, and the app leaves the cost out of your deductions. The CPA packet shows the total",
       items: d.expenses.filter(e => e.reimbursable && e.reimbursed && e.deductible !== false),
       list: expList("doubledip"),
     });
@@ -94,8 +95,57 @@ const Alerts = (() => {
       items: d.mileage.filter(m => !String(m.businessPurpose || "").trim() || !String(m.destination || "").trim()),
       list: { "mi-list": { filters: { yr, flag: "incomplete" } } },
     });
+    push({
+      id: "mi-rate", icon: "⛽", route: "settings", severity: "warn", weight: 1,
+      title: `The ${year} mileage rate isn't set yet`,
+      sub: `Trips use ${Store.fmtRate(Store.mileageRate(year))} a mile, the last rate known. Once the IRS has announced ${year}'s, enter it in Settings`,
+      items: d.mileage.length && !Store.mileageRateKnown(year) ? [{}] : [],
+    });
 
-    /* --- Income --- */
+    /* --- Income --- counted in the year it is received: a payment missing from income, or
+       income with no payment behind it, puts a year's total wrong */
+    push({
+      id: "inv-not-in-income", icon: "💵", route: "invoices", severity: "bad", weight: 3,
+      title: `Invoice payments from ${year} missing from your income`,
+      sub: "Marked paid, but no income entry records the money. Open each one and tap “Log it as income” — or “Already in my income”, if one deposit covered several jobs",
+      items: S.invoices.filter(i => Invoices.notInIncome(i, year)),
+      list: { "inv-list": { filters: { status: "unlogged", paidyr: yr } } },
+    });
+    push({
+      id: "wo-paid-no-income", icon: "💵", route: "workorders", severity: "warn", weight: 2,
+      title: `Jobs marked paid with no income logged`,
+      sub: `No income is tied to them. Open each one and tap “Log its payment”. If the money is already in your Income list, untick “Log it as income” there, so it isn't counted twice`,
+      items: S.workOrders.filter(w => WO.paidNoIncome(w, year)),
+      list: woList("noincome:" + yr),
+    });
+    push({
+      id: "inc-not-paid", icon: "⚖️", route: "income", severity: "bad", weight: 3,
+      title: `Counted in ${year}, but the invoice isn't marked paid`,
+      sub: "One of the two is wrong: mark the invoice paid, or delete the income entry",
+      items: d.income.filter(Invoices.notMarkedPaid),
+      list: incList("notpaid"),
+    });
+    push({
+      id: "inc-over-billed", icon: "✌️", route: "invoices", severity: "bad", weight: 3,
+      title: "More income logged than the invoice billed",
+      sub: "One payment may be in your income twice. Open each one to see its entries",
+      items: S.invoices.filter(i => Store.invoiceOverLogged(i) && Store.invoiceReceipts(i).some(r => U.yearOf(r.date) === Number(year))),
+      list: { "inv-list": { filters: { status: "overlogged", paidyr: yr } } },
+    });
+    push({
+      id: "inc-year-mismatch", icon: "📅", route: "invoices", severity: "bad", weight: 3,
+      title: "Paid in one year, counted as income in another",
+      sub: "The invoice and its income entry have different dates. Open it and tap the right year",
+      items: S.invoices.filter(Invoices.yearMismatch),
+      list: invList("yearmix"),
+    });
+    push({
+      id: "inc-future", icon: "⏭️", route: "income", severity: "bad", weight: 2,
+      title: "Income dated in the future",
+      sub: "Left out of every total until that day comes. If the money is already in, correct the date",
+      items: Number(year) < thisYear ? [] : S.income.filter(i => i.date > today),
+      list: { "inc-list": { filters: { flag: "future" } } },   // (next year's too: early January is where they tend to be)
+    });
     push({
       id: "inc-unlinked", icon: "💵", route: "income", severity: "warn", weight: 2,
       title: "Income not linked to an invoice or 1099 source",
@@ -117,7 +167,7 @@ const Alerts = (() => {
       id: "wo-uninvoiced", icon: "📋", route: "workorders", severity: "warn", weight: 2,
       title: "Reports submitted but not invoiced",
       sub: "Create the invoice so revenue isn't missed",
-      items: wos.filter(w => w.status === "Submitted"),
+      items: wos.filter(WO.isUnbilled),
       list: woList("unbilled"),
     });
     push({
@@ -216,15 +266,16 @@ const Alerts = (() => {
     });
 
     /* --- Quarterly taxes --- */
-    const dueSoon = SCHEMA.quarterDueDates(Number(year)).filter(q => {
+    // (January's payment is last year's Q4: it is due while the pages already show the new year)
+    const quarters = [...(Number(year) === thisYear ? SCHEMA.quarterDueDates(thisYear - 1) : []), ...SCHEMA.quarterDueDates(year)];
+    const dueSoon = quarters.filter(q => {
       const dd = U.daysFromToday(q.due);
-      const paidForQ = S.taxPayments.some(p => Number(p.taxYear) === Number(year) && p.quarter === q.q);
-      return dd !== null && dd >= -10 && dd <= 21 && !paidForQ;
+      return dd >= -10 && dd <= 21 && !quarterPaid(q);
     });
     push({
       id: "tax-quarter", icon: "🏛️", route: "taxes", severity: "warn", weight: 2,
       title: "Quarterly estimated tax due soon (or just passed)",
-      sub: dueSoon.map(q => `${q.q} due ${U.fmtDate(q.due)}`).join(" · "),
+      sub: dueSoon.map(q => `${q.q} ${q.year} due ${U.fmtDate(q.due)}`).join(" · "),
       items: dueSoon,
     });
 
@@ -251,15 +302,38 @@ const Alerts = (() => {
       items: Store.backupDue() ? [{}] : [],
     });
 
+    /* --- Last year's books --- the pages move to the new year on January 1, but what's left to
+       finish in the old one doesn't: it stays on the list until the return is due, or the year
+       is locked */
+    const last = thisYear - 1;
+    if (Number(year) === thisYear && today <= SCHEMA.taxDueDate(thisYear, 4) && !Store.isYearLocked(last)) {
+      const open = U.sortBy(runChecks(last).filter(c => c.count && c.severity !== "info" && DATED_CHECKS.includes(c.id)), c => c.count, -1);
+      push({
+        id: "last-year", icon: "🗓️", route: "dashboard", action: "year:" + last, severity: "warn", weight: 0,
+        title: `Still to finish in ${last}`,
+        sub: open.length ? `Tap to open ${last}. Most of it: ${open[0].title}` : "",
+        items: open.flatMap(c => c.items),
+      });
+    }
+
     return checks;
   }
+  /** The checks that look at one tax year's records — the rest are the same whichever year is in view. */
+  const DATED_CHECKS = ["exp-missing-receipt", "exp-missing-purpose", "exp-uncategorized", "exp-cpa-review", "exp-reimb-unbilled",
+    "exp-double-dip", "mi-missing-purpose", "mi-rate", "inv-not-in-income", "wo-paid-no-income", "inc-not-paid", "inc-over-billed", "inc-unlinked", "inc-cpa-review",
+    "inc-no-state", "wo-no-state", "ctr-1099", "ten99-mismatch"];
+
+  /** The federal estimated payment is logged for this quarter (a row of SCHEMA.quarterDueDates).
+      A state payment alone doesn't settle the IRS's. */
+  const quarterPaid = q => Store.state.taxPayments.some(p => Number(p.taxYear) === q.year && p.quarter === q.q && isFederal(p));
+  const isFederal = p => !["State", "Local/Other"].includes(p.jurisdiction);
 
   /** 1099 reconciliation rows for a year. */
   function reconcile1099(year) {
     const S = Store.state;
     const rows = [];
     for (const c of S.clients) {
-      const incomeTotal = U.sum(S.income.filter(i => i.clientId === c.id && U.yearOf(i.date) === Number(year) && i.is1099), i => i.amount);
+      const incomeTotal = U.sum(Store.yearData(year).income.filter(i => i.is1099 && Store.incomeClientId(i) === c.id), i => i.amount);
       const rec = S.form1099s.find(f => f.clientId === c.id && Number(f.taxYear) === Number(year));
       const expected = c.expects1099 || incomeTotal >= SCHEMA.nec1099Threshold(year);
       if (!expected && !rec && incomeTotal === 0) continue;
@@ -279,6 +353,7 @@ const Alerts = (() => {
   function cpaScore(year) {
     const checks = runChecks(year);
     const ids = ["exp-missing-receipt", "exp-missing-purpose", "exp-uncategorized", "exp-cpa-review",
+      "inv-not-in-income", "inc-not-paid", "inc-over-billed", "inc-year-mismatch", "inc-future",
       "inc-unlinked", "inc-cpa-review", "mi-missing-purpose", "wo-uninvoiced", "inv-paid-missing-info",
       "asset-depr", "ctr-1099", "ten99-mismatch", "dupes"];
     return scoreFrom(checks, ids, year);
@@ -288,7 +363,8 @@ const Alerts = (() => {
   function auditScore(year) {
     const checks = runChecks(year);
     const ids = ["exp-missing-receipt", "exp-missing-purpose", "exp-uncategorized", "mi-missing-purpose",
-      "exp-double-dip", "exp-large", "inc-unlinked", "ten99-mismatch", "ho-review", "dupes"];
+      "inv-not-in-income", "inc-not-paid", "inc-over-billed", "inc-year-mismatch", "inc-future",
+      "exp-large", "inc-unlinked", "ten99-mismatch", "ho-review", "dupes"];
     return scoreFrom(checks, ids, year);
   }
 
@@ -331,5 +407,5 @@ const Alerts = (() => {
     return { score: Math.round(complete / trips.length * 100), complete, total: trips.length };
   }
 
-  return { runChecks, attention, cpaScore, auditScore, healthScore, mileageScore, reconcile1099, isLargeExpense };
+  return { runChecks, attention, quarterPaid, isFederal, cpaScore, auditScore, healthScore, mileageScore, reconcile1099, isLargeExpense };
 })();

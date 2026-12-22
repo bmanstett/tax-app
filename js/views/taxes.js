@@ -7,10 +7,22 @@
 window.Views = window.Views || {};
 
 const Taxes = (() => {
-  function addPayment(presets) {
+  /** The payment most likely being logged: the next one due (or up to ten days past due) with
+      nothing logged against it. In January that is last year's Q4, not this year's Q1. */
+  function nextDue(year = App.viewYear()) {
+    const now = new Date().getFullYear();
+    return [...(year === now ? SCHEMA.quarterDueDates(year - 1) : []), ...SCHEMA.quarterDueDates(year)]
+      .find(q => U.daysFromToday(q.due) >= -10 && !Alerts.quarterPaid(q)) || null;
+  }
+  /** …or the one falling due about now, even with a payment in for it: the state's goes in next to
+      the IRS's. */
+  const dueNow = (year = App.viewYear()) => [...SCHEMA.quarterDueDates(year - 1), ...SCHEMA.quarterDueDates(year)]
+    .find(q => Math.abs(U.daysFromToday(q.due)) <= 21) || null;
+  function addPayment(presets = {}) {
+    const q = presets.quarter ? null : dueNow() || nextDue();
     UI.openForm("taxPayment", null, {
-      presets: { taxYear: App.viewYear(), ...presets },
-      onSave: vals => { if (!Store.add("taxPayment", vals)) return false; UI.toast("Tax payment logged", "success"); App.rerender(); },
+      presets: { taxYear: q ? q.year : App.viewYear(), ...(q ? { quarter: q.q } : {}), ...presets },
+      onSave: vals => { if (!Store.add("taxPayment", vals)) return false; UI.toast(`Tax payment logged — ${vals.quarter} ${vals.taxYear}`, "success"); App.rerender(); },
     });
   }
   function editPayment(rec) {
@@ -19,7 +31,7 @@ const Taxes = (() => {
       deleteFn: r => { if (Store.remove("taxPayment", r.id)) UI.toast("Payment deleted"); App.rerender(); },
     });
   }
-  return { addPayment, editPayment };
+  return { addPayment, editPayment, nextDue };
 })();
 
 Views.taxes = {
@@ -31,6 +43,8 @@ Views.taxes = {
     const d = Store.yearData(year);
     const quarters = SCHEMA.quarterDueDates(year);
     const locked = Store.isYearLocked(year);
+    // last year's fourth payment falls due in January, when this page already shows the new year
+    const due = Taxes.nextDue(year), lastQ4 = due && due.year < year ? due : null;
 
     /* Schedule C-style expense rollup */
     const byLine = {};
@@ -50,6 +64,10 @@ Views.taxes = {
     el.innerHTML = UI.pageHeader("Quarterly Taxes & Year-End Planning",
       `Organizer-level estimates for tax year <strong>${year}</strong>${locked ? " · " + UI.badge("YEAR LOCKED", "red") : ""}. Confirm all amounts with your CPA.`,
       `${App.yearPickerHtml()}<button class="btn btn-primary" id="tx-add">＋ Log Tax Payment</button>`) + `
+      ${lastQ4 ? `<div class="travel-ask">
+        <div class="travel-ask-text"><strong>🏛️ The last ${lastQ4.year} payment (Q4) is ${U.daysFromToday(lastQ4.due) < 0 ? "past due — it was due" : "due"} ${U.fmtDate(lastQ4.due)}.</strong> Nothing is logged for it yet. What it covers is on the ${lastQ4.year} page.</div>
+        <div class="travel-choices"><button class="btn btn-sm btn-primary" id="tx-q4-log">Log it</button><button class="btn btn-sm" id="tx-q4-year">Open ${lastQ4.year}</button></div>
+      </div>` : ""}
 
       <div class="stat-grid">
         ${UI.statCard({ label: "Gross income", value: U.money(t.grossIncome), color: "green" })}
@@ -67,7 +85,7 @@ Views.taxes = {
         <div>
           <div class="card">
             <div class="card-title">🏛️ Quarterly estimated payments — ${year}</div>
-            <div class="card-sub">Typical IRS due dates. A simple even split of the reserve is shown as a planning aid only.</div>
+            <div class="card-sub">IRS due dates (moved to the next business day when the 15th is a weekend or holiday). A simple even split of the reserve is shown as a planning aid only.</div>
             <div class="table-wrap"><table class="data-table">
               <thead><tr><th>Quarter</th><th>Period</th><th>Due date</th><th class="num">Even-split est.</th><th class="num">Paid</th><th>Status</th></tr></thead>
               <tbody>
@@ -75,9 +93,10 @@ Views.taxes = {
                   const pays = d.taxPayments.filter(p => p.quarter === q.q);
                   const paid = U.sum(pays, p => p.amount);
                   const dd = U.daysFromToday(q.due);
-                  const status = paid > 0 ? UI.badge("Paid", "green")
-                    : dd < 0 ? UI.badge("Past due — not logged", "red")
-                    : dd <= 21 ? UI.badge(`Due in ${dd}d`, "amber") : UI.badge("Upcoming", "slate");
+                  // a state or local payment alone doesn't settle the federal one
+                  const status = Alerts.quarterPaid(q) ? UI.badge("Paid", "green")
+                    : dd < 0 ? UI.badge(paid ? "Federal not logged" : "Past due — not logged", "red")
+                    : dd <= 21 ? UI.badge(`${paid ? "Federal due" : "Due"} in ${dd}d`, "amber") : UI.badge(paid ? "Federal upcoming" : "Upcoming", "slate");
                   return `<tr data-q="${q.q}" style="cursor:pointer">
                     <td><strong>${q.q}</strong></td><td>${q.period}</td><td>${U.fmtDate(q.due)}</td>
                     <td class="num">${U.money(t.totalReserve / 4)}</td>
@@ -146,7 +165,11 @@ Views.taxes = {
       ${UI.disclaimerHtml()}`;
 
     el.querySelector("#tx-add").addEventListener("click", () => Taxes.addPayment());
-    el.querySelectorAll("[data-q]").forEach(tr => tr.addEventListener("click", () => Taxes.addPayment({ quarter: tr.getAttribute("data-q") })));
+    if (lastQ4) {
+      el.querySelector("#tx-q4-log").addEventListener("click", () => Taxes.addPayment({ taxYear: lastQ4.year, quarter: lastQ4.q }));
+      el.querySelector("#tx-q4-year").addEventListener("click", () => App.go("taxes", { year: lastQ4.year }));
+    }
+    el.querySelectorAll("[data-q]").forEach(tr => tr.addEventListener("click", () => Taxes.addPayment({ taxYear: year, quarter: tr.getAttribute("data-q") })));
     el.querySelectorAll("[data-pay]").forEach(tr => tr.addEventListener("click", e => {
       e.stopPropagation();
       const p = Store.get("taxPayment", tr.getAttribute("data-pay"));
@@ -160,10 +183,20 @@ Views.taxes = {
 
     const lockBtn = el.querySelector("#tx-lock");
     if (lockBtn) lockBtn.addEventListener("click", async () => {
+      // what a locked year will refuse, and it doesn't have yet
+      const trips = WO.missingTrips(year), money = Store.all("invoice").filter(i => Invoices.notInIncome(i, year));
+      const paid = Store.all("workOrder").filter(w => WO.paidNoIncome(w, year));
+      const missing = [
+        year >= new Date().getFullYear() ? `${year} isn't over yet.` : "",
+        trips.length ? `${trips.length} job${trips.length > 1 ? "s" : ""} with a trip in ${year} ${trips.length > 1 ? "have" : "has"} no mileage logged (${U.escapeHtml(Reports.jobNames(trips))}).` : "",
+        money.length ? `${money.length} invoice payment${money.length > 1 ? "s" : ""} from ${year} ${money.length > 1 ? "aren't" : "isn't"} in your income (${U.escapeHtml(money.slice(0, 3).map(i => i.invoiceNumber).join(", "))}${money.length > 3 ? ` and ${money.length - 3} more` : ""}).` : "",
+        paid.length ? `${paid.length} job${paid.length > 1 ? "s" : ""} marked paid ${paid.length > 1 ? "have" : "has"} no income logged (${U.escapeHtml(Reports.jobNames(paid))}).` : "",
+      ].filter(Boolean);
       const ok = await UI.confirm(`Lock tax year ${year}?`,
-        `Records dated in ${year} become read-only until unlocked. Do this after your CPA export.`,
-        { danger: true, confirmLabel: "Lock year" });
-      if (ok) {
+        `Records dated in ${year} become read-only until unlocked. Do this after your CPA export.` +
+        (missing.length ? `<br><br><strong>Before you lock it:</strong> ${missing.join(" ")} A locked year takes nothing new.` : ""),
+        { danger: true, confirmLabel: missing.length ? "Lock it anyway" : "Lock year" });
+      if (ok && !Store.isYearLocked(year)) {
         Store.state.lockedYears.push(year);
         Store.logAudit("updated", "settings", { id: "yearLock" }, [{ field: "lockedYear", from: "", to: year }]);
         Store.save(); UI.toast(`Tax year ${year} locked`, "success"); App.rerender();

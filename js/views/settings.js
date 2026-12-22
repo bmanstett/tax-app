@@ -17,7 +17,8 @@ Views.settings = {
     const rates = s.mileageRates || {};
     const ratesH2 = s.mileageRatesH2 || {};
     // every year with a rate set, plus this year and last (shown at the published rate until one is saved)
-    const rateYears = [...new Set([...Object.keys(rates), ...Object.keys(ratesH2), s.taxYear, s.taxYear - 1].map(Number).filter(Boolean))].sort((a, b) => b - a);
+    const thisYear = new Date().getFullYear();
+    const rateYears = [...new Set([...Object.keys(rates), ...Object.keys(ratesH2), thisYear, thisYear - 1].map(Number).filter(Boolean))].sort((a, b) => b - a);
     const rateInp = "width:92px;padding:8px;border:1px solid var(--border-strong);border-radius:8px;background:var(--bg-elev);color:var(--text)";
     const rateRowHtml = (y, r1, r2) => {
       const irs = Store.IRS_MILEAGE[y];
@@ -32,7 +33,8 @@ Views.settings = {
         <span style="font-size:12px;color:var(--text-3)">$/mi</span>
         <input type="number" step="0.005" min="0" data-rate-year-h2="${y}" value="${r2 ?? ""}" placeholder="${ph2}" style="${rateInp}" title="Rate from July 1 — only when the IRS changed it mid-year">
         <span style="font-size:12px;color:var(--text-3)">from Jul 1</span>
-        ${irs ? `<span style="font-size:11.5px;color:var(--text-3)">IRS: ${irs.map(Store.fmtRate).join(" → ")}</span>` : ""}
+        ${irs ? `<span style="font-size:11.5px;color:var(--text-3)">IRS: ${irs.map(Store.fmtRate).join(" → ")}</span>`
+          : Store.mileageRateKnown(y) ? "" : `<span style="font-size:11.5px;color:var(--amber)">not set — trips use ${Store.fmtRate(Store.mileageRate(y))} for now</span>`}
       </div>`;
     };
 
@@ -61,7 +63,7 @@ Views.settings = {
     el.innerHTML = UI.pageHeader("Settings & Backup", "Business profile, tax assumptions, and data management. Data lives only in this browser — back up regularly.") + `
       <div class="grid-2">
         <div>
-          <div class="card">
+          <div class="card" data-own-save>
             <div class="card-title">🏢 Business profile</div>
             <div class="form-grid">
               <div class="field span-2"><label>Business name</label><input type="text" id="st-bizname" value="${U.escapeHtml(s.businessName)}"></div>
@@ -97,11 +99,12 @@ Views.settings = {
             <button class="btn btn-primary" id="st-save-profile">Save profile</button>
           </div>
 
-          <div class="card">
+          <div class="card" data-own-save>
             <div class="card-title">🧮 Tax assumptions</div>
             <div class="card-sub">Used for reserve estimates only. Set with your CPA. Estimates ≠ advice.</div>
             <div class="form-grid">
-              <div class="field"><label>Working tax year</label><input type="number" id="st-taxyear" value="${s.taxYear}"></div>
+              <div class="field"><label>Tax year in view</label><input type="text" value="${App.viewYear()}" disabled>
+                <div class="hint">Follows the calendar: on January 1 every page moves to the new year. To look at another year, use the year menu at the top of the Dashboard, Income or Expenses page.</div></div>
               <div class="field"><label>SE tax rate % (of 92.35% of net)</label><input type="number" step="0.1" id="st-se" value="${s.seTaxRatePct}"></div>
               <div class="field"><label>Federal reserve % of net</label><input type="number" step="0.5" id="st-fed" value="${s.federalReservePct}"></div>
               <div class="field"><label>State reserve % of net</label><input type="number" step="0.5" id="st-state" value="${s.stateReservePct}"></div>
@@ -120,7 +123,7 @@ Views.settings = {
         </div>
 
         <div>
-          <div class="card" id="st-sync-card">
+          <div class="card" id="st-sync-card" data-own-save>
             <div class="card-title">☁️ Phone & desktop sync</div>
             ${Sync.config.enabled ? `
               <div class="card-sub">Syncing with <strong>${U.escapeHtml(Sync.config.repoFull)}</strong> (private GitHub repo).
@@ -194,7 +197,7 @@ Views.settings = {
               <button class="btn" id="st-fix-states">Set work states from loss locations</button>
               <button class="btn" id="st-fix-mileage">🚗 Log mileage for paid jobs</button>
             </div>
-            <div class="hint" style="font-size:11.5px;color:var(--text-3);margin-bottom:8px">“Sync income dates” re-dates each invoice-linked income entry to that invoice’s <strong>payment date</strong>, so the monthly income / net-profit charts land in the month the invoice was actually paid. (Set the payment date on each invoice first.)</div>
+            <div class="hint" style="font-size:11.5px;color:var(--text-3);margin-bottom:8px">“Sync income dates” re-dates each invoice-linked income entry to that invoice’s <strong>payment date</strong>, so the monthly charts and the tax year land where the invoice was actually paid. It shows you the list before changing anything.</div>
             <div id="st-health-out"></div>
           </div>
 
@@ -232,11 +235,19 @@ Views.settings = {
         status.innerHTML = "Not set up on this computer yet.";
         actions.innerHTML = btn("st-inbox-choose", "📁 Choose Work Orders folder", true);
       } else {
+        const esc = U.escapeHtml, { problems = [], leftOut = [] } = last || {}, news = Inbox.recent;
         const lastTxt = !last ? "Not checked yet this session."
           : last.needsPermission ? `<span style="color:var(--amber);font-weight:700">Needs your OK — click Check now.</span>`
-          : last.error ? `<span style="color:var(--red);font-weight:700">${U.escapeHtml(last.error)}</span>`
-          : `Last check ${U.fmtDateTime(last.at)} — ${last.imported.length ? last.imported.map(r => U.escapeHtml(`${r.label}: ${r.kind}`)).join(", ") : "nothing new"}.`;
-        status.innerHTML = `Watching <strong>${U.escapeHtml(name)}</strong>. ${lastTxt}`;
+          : last.error ? `<span style="color:var(--red);font-weight:700">${esc(last.error)}</span>`
+          : `Last check ${U.fmtDateTime(last.at)}${last.imported.length || problems.length ? "" : " — nothing new"}.`;
+        status.innerHTML = `Watching <strong>${esc(name)}</strong>. ${lastTxt}` +
+          (problems.length ? `<div class="inbox-list"><strong style="color:var(--amber)">⚠️ Left alone until it's fixed</strong>
+            <ul>${problems.map(r => `<li><strong>${esc(r.label)}</strong>: ${esc(r.text)}</li>`).join("")}</ul></div>` : "") +
+          (news.length ? `<div class="inbox-list"><strong>Since the app was opened</strong>
+            <ul>${news.map(r => `<li><strong>${esc(r.label)}</strong> (${esc(r.kind)})${r.text ? `: ${esc(U.truncate(r.text, 160))}` : ""}</li>`).join("")}</ul></div>` : "") +
+          (leftOut.length ? `<div class="inbox-list"><strong>Deleted in the app, so not added again</strong>
+            <ul>${leftOut.map(r => `<li><strong>${esc(r.label)}</strong>${r.who ? ` · ${esc(r.who)}` : ""} · deleted ${esc(U.fmtDate(U.localDateOf(r.at)))}
+              <button type="button" class="btn btn-sm" data-inbox-back="${esc(r.pn)}">Add it back</button></li>`).join("")}</ul></div>` : "");
         actions.innerHTML = btn("st-inbox-scan", "📥 Check now", true) + btn("st-inbox-choose", "Change folder") + btn("st-inbox-off", "Stop watching");
       }
       const run = async fn => {
@@ -247,6 +258,10 @@ Views.settings = {
       if (c) c.addEventListener("click", () => run(() => Inbox.choose()));
       if (sc) sc.addEventListener("click", () => run(() => Inbox.scan({ interactive: true })));
       if (off) off.addEventListener("click", () => run(async () => { await Inbox.disconnect(); UI.toast("Inbox turned off on this computer"); }));
+      status.querySelectorAll("[data-inbox-back]").forEach(b => b.addEventListener("click", () => {
+        b.disabled = true;
+        run(() => Inbox.addBack(b.getAttribute("data-inbox-back")));
+      }));
     }
     if (Inbox.supported()) paintInbox();
 
@@ -255,15 +270,18 @@ Views.settings = {
       return [...el.querySelectorAll("#st-pes .pe-row")].map(row => ({
         state: row.querySelector("[data-pe-state]").value.trim().toUpperCase(),
         number: row.querySelector("[data-pe-num]").value.trim(),
-        expires: row.querySelector("[data-pe-exp]").value || "",
+        expires: U.readDate(row.querySelector("[data-pe-exp]")).iso,
       })).filter(p => p.number);
     }
     function savePeNumbers() {
+      if (UI.halfTyped(el.querySelectorAll("#st-pes [data-pe-exp]"))) return;   // a date without its year would save as no date
       const peNumbers = readPeNumbers();
       const cur = live();
       cur.peNumbers = peNumbers;
       cur.peNumber = peNumbers.length ? peNumbers[0].number : "";
       Store.markSettingsChanged();   // persists + stamps for sync
+      // (a row with no number yet isn't saved, and still counts as unsaved)
+      el.querySelectorAll("#st-pes .pe-row").forEach(row => { if (row.querySelector("[data-pe-num]").value.trim()) row.querySelectorAll("input").forEach(UI.settle); });
       App.refreshNav();
     }
     g("#st-add-pe").addEventListener("click", () => {
@@ -275,64 +293,84 @@ Views.settings = {
     });
     g("#st-pes").addEventListener("input", e => {
       const exp = e.target.closest("[data-pe-exp]");
-      if (exp) { const b = exp.closest(".pe-row").querySelector("[data-pe-badge]"); if (b) b.innerHTML = peExpiryBadge(exp.value); }
+      if (exp) { const b = exp.closest(".pe-row").querySelector("[data-pe-badge]"); if (b) b.innerHTML = peExpiryBadge(U.readDate(exp).problem ? "" : U.readDate(exp).iso); }
     });
     // save when a field loses focus (change fires on blur for text + on pick for date)
-    g("#st-pes").addEventListener("change", () => savePeNumbers());
+    const midDate = box => box.matches("[data-pe-exp]") && !!U.readDate(box).problem;
+    g("#st-pes").addEventListener("change", e => {
+      if (e.target === document.activeElement && midDate(e.target)) return;   // a date box says "change" at every digit of the year
+      savePeNumbers();
+    });
+    g("#st-pes").addEventListener("focusout", e => { if (midDate(e.target)) UI.toast(U.readDate(e.target).problem, "error", 4500); });
+
+    /* Both cards save only the boxes that were changed. The profile syncs as one piece, and this
+       page may have been drawn before the other device's last change came in: writing every box
+       back put the old values over it. */
+    const text = b => b.value.trim(), num = b => Number(b.value) || 0;
+    /** The changed boxes of a card → the settings they stand for, or null when one is half typed. */
+    function changedBoxes(map) {
+      const boxes = Object.entries(map).map(([key, [id, read]]) => ({ key, box: g(id), read }));
+      if (UI.halfTyped(boxes.map(b => b.box))) return null;
+      const changed = boxes.filter(b => UI.touched(b.box));
+      return { values: Object.fromEntries(changed.map(b => [b.key, b.read(b.box)])), done: () => changed.forEach(b => UI.settle(b.box)) };
+    }
 
     g("#st-save-profile").addEventListener("click", () => {
-      const peNumbers = readPeNumbers();
       const cur = live();
-      Object.assign(cur, {
-        businessName: g("#st-bizname").value.trim() || cur.businessName,
-        entityType: g("#st-entity").value.trim(),
-        ownerName: g("#st-owner").value.trim(),
-        engineerName: g("#st-engineer").value.trim(),
-        peNumbers,
-        peNumber: peNumbers.length ? peNumbers[0].number : "",
-        coaNumber: g("#st-coa").value.trim(),
-        businessStartDate: g("#st-start").value,
-        officeState: g("#st-officestate").value,
-        defaultFieldWorkPct: Math.min(Math.max(Number(g("#st-fieldpct").value) || 0, 0), 100),
-        homeBase: g("#st-homebase").value.trim(),
-        businessAddress: g("#st-address").value,
-        businessEmail: g("#st-email").value.trim(),
-        businessPhone: g("#st-phone").value.trim(),
-        defaultHourlyRate: Number(g("#st-rate").value) || 0,
-        defaultPaymentTerms: g("#st-terms").value,
+      const c = changedBoxes({
+        businessName: ["#st-bizname", b => text(b) || cur.businessName],
+        entityType: ["#st-entity", text],
+        ownerName: ["#st-owner", text],
+        engineerName: ["#st-engineer", text],
+        coaNumber: ["#st-coa", text],
+        businessStartDate: ["#st-start", b => U.readDate(b).iso],
+        officeState: ["#st-officestate", b => b.value],
+        defaultFieldWorkPct: ["#st-fieldpct", b => Math.min(Math.max(num(b), 0), 100)],
+        homeBase: ["#st-homebase", text],
+        businessAddress: ["#st-address", b => b.value],
+        businessEmail: ["#st-email", text],
+        businessPhone: ["#st-phone", text],
+        defaultHourlyRate: ["#st-rate", num],
+        defaultPaymentTerms: ["#st-terms", b => b.value],
       });
+      if (!c) return;
+      if (!Object.keys(c.values).length) { UI.toast("Nothing here has changed since it was last saved"); return; }
+      Object.assign(cur, c.values);
       Store.markSettingsChanged(); UI.toast("Profile saved", "success"); App.refreshNav();
+      c.done();
     });
 
     g("#st-save-tax").addEventListener("click", () => {
-      const newRates = {}, newRatesH2 = {};
-      el.querySelectorAll("[data-rate-year]").forEach(inp => {
-        const y = Number(inp.getAttribute("data-rate-year"));
-        const v = Number(inp.value);
-        if (y && v > 0) newRates[y] = v;
-      });
-      el.querySelectorAll("[data-rate-year-h2]").forEach(inp => {
-        const y = Number(inp.getAttribute("data-rate-year-h2"));
-        const v = Number(inp.value);
-        if (y && v > 0) newRatesH2[y] = v;
-      });
       const cur = live();
-      Object.assign(cur, {
-        taxYear: Number(g("#st-taxyear").value) || cur.taxYear,
-        seTaxRatePct: Number(g("#st-se").value) || 0,
-        federalReservePct: Number(g("#st-fed").value) || 0,
-        stateReservePct: Number(g("#st-state").value) || 0,
-        largeExpenseThreshold: Number(g("#st-large").value) || 2500,
-        backupReminderDays: Number(g("#st-bakdays").value) || 14,
-        mileageRates: newRates,       // a blank year falls back to the published IRS rate
-        mileageRatesH2: newRatesH2,
+      const c = changedBoxes({
+        seTaxRatePct: ["#st-se", num],
+        federalReservePct: ["#st-fed", num],
+        stateReservePct: ["#st-state", num],
+        largeExpenseThreshold: ["#st-large", b => num(b) || 2500],
+        backupReminderDays: ["#st-bakdays", b => num(b) || 14],
       });
+      if (!c) return;
+      const rateBoxes = [...el.querySelectorAll("[data-rate-year], [data-rate-year-h2]")];
+      if (UI.halfTyped(rateBoxes)) return;
+      const changedRates = rateBoxes.filter(UI.touched);
+      if (!changedRates.length && !Object.keys(c.values).length) { UI.toast("Nothing here has changed since it was last saved"); return; }
+      const rateSets = { mileageRates: { ...(cur.mileageRates || {}) }, mileageRatesH2: { ...(cur.mileageRatesH2 || {}) } };
+      changedRates.forEach(b => {
+        const h2 = b.hasAttribute("data-rate-year-h2"), set = rateSets[h2 ? "mileageRatesH2" : "mileageRates"];
+        const y = Number(b.getAttribute(h2 ? "data-rate-year-h2" : "data-rate-year")), v = Number(b.value);
+        if (v > 0) set[y] = v; else delete set[y];   // a blank year falls back to the published IRS rate
+      });
+      Object.assign(cur, c.values, changedRates.length ? rateSets : {});
       Store.logAudit("updated", "settings", { id: "assumptions" }, [{ field: "taxAssumptions", from: "", to: "updated" }]);
-      Store.markSettingsChanged(); UI.toast("Tax assumptions saved", "success"); App.rerender();
+      Store.markSettingsChanged(); UI.toast("Tax assumptions saved", "success"); App.refreshNav();
+      c.done();
+      // the rate rows again, with what their blanks mean now (nothing else on the page is redrawn: it may hold typing)
+      const years = new Set([...rateBoxes.map(b => Number(b.getAttribute("data-rate-year") || b.getAttribute("data-rate-year-h2")))]);
+      g("#st-rates").innerHTML = [...years].sort((a, b) => b - a).map(y => rateRowHtml(y, rateSets.mileageRates[y], rateSets.mileageRatesH2[y])).join("");
     });
 
     g("#st-add-rate").addEventListener("click", () => {
-      const y = prompt("Tax year for the new rate (e.g. " + (s.taxYear + 1) + "):", String(s.taxYear + 1));
+      const y = prompt("Tax year for the new rate (e.g. " + (thisYear + 1) + "):", String(thisYear + 1));
       const yr = Number(y);
       if (!yr || yr < 2000 || yr > 2100) return;
       if (el.querySelector(`[data-rate-row="${yr}"]`)) return;   // already listed
@@ -385,7 +423,7 @@ Views.settings = {
     if (syncNow) syncNow.addEventListener("click", async () => {
       syncNow.disabled = true; syncNow.textContent = "Syncing…";
       await Sync.now();
-      App.rerender();
+      if (!App.rerenderIfIdle()) { syncNow.disabled = false; syncNow.textContent = "🔄 Sync now"; }   // something typed here isn't saved yet
     });
     const syncOff = g("#st-sync-off");
     if (syncOff) syncOff.addEventListener("click", async () => {
@@ -400,9 +438,13 @@ Views.settings = {
       const json = await Store.exportJSON(true);
       U.download(`anstett-books-backup-${U.todayISO()}.json`, json);
       Store.markBackedUp();
-      Store.setYearCheck(App.viewYear(), "backup", true);
+      // the year-end checklist asks for a backup of the finished year: last year while it's still
+      // being closed (January to April), this year once December is here
+      const today = U.todayISO(), y = U.yearOf(today);
+      const closing = today.slice(5) < "05-01" && !Store.isYearLocked(y - 1) ? y - 1 : today.slice(5, 7) === "12" ? y : null;
+      if (closing) Store.setYearCheck(closing, "backup", true);
       UI.toast("Backup exported ✓", "success");
-      setTimeout(() => App.rerender(), 400);
+      setTimeout(() => App.rerenderIfIdle(), 400);
     });
 
     g("#st-import").addEventListener("click", () => g("#st-import-file").click());
@@ -440,16 +482,32 @@ Views.settings = {
           issues.map(i => `<div style="font-size:12.5px;color:var(--text-2);padding:3px 0;border-bottom:1px dashed var(--border)">• ${U.escapeHtml(i)}</div>`).join("")
         : `<div style="font-size:13px;color:var(--green);font-weight:700">✓ No integrity issues found.</div>`;
     });
-    g("#st-fix-incdates").addEventListener("click", () => {
-      let n = 0, invoicesWithoutDate = 0;
-      Store.state.invoices.forEach(inv => {
-        const linked = Store.state.income.some(i => i.invoiceId === inv.id);
-        if (inv.paymentDate) n += Invoices.syncIncomeDates(inv);
-        else if (linked) invoicesWithoutDate++;
-      });
-      g("#st-health-out").innerHTML = `<div style="font-size:13px;font-weight:700;color:${n ? "var(--green)" : "var(--text-2)"}">${n ? `✓ Re-dated ${n} income entr${n > 1 ? "ies" : "y"} to match invoice payment dates. Your monthly charts now reflect them.` : "No changes — income dates already match invoice payment dates."}</div>` +
-        (invoicesWithoutDate ? `<div class="hint" style="font-size:12px;color:var(--amber);margin-top:5px">${invoicesWithoutDate} paid invoice(s) have no payment date set — open each and set its Payment Date, then run this again.</div>` : "");
-      if (n) UI.toast(`Updated ${n} income date${n > 1 ? "s" : ""}`, "success");
+    g("#st-fix-incdates").addEventListener("click", async () => {
+      const out = g("#st-health-out");
+      const moves = Store.state.invoices.flatMap(inv => Invoices.entriesToMove(inv).map(entry => ({ inv, entry })));
+      const undated = Store.state.invoices.filter(i => i.status === "Paid" && !i.paymentDate).length;
+      const undatedNote = undated ? `<div class="hint" style="font-size:12px;color:var(--amber);margin-top:5px">${undated} paid invoice${undated > 1 ? "s have" : " has"} no payment date — tap “Complete paid-invoice payment info” first, then run this again.</div>` : "";
+      if (!moves.length) {
+        out.innerHTML = `<div style="font-size:13px;font-weight:700;color:var(--text-2)">No changes — income dates already match invoice payment dates.</div>` + undatedNote;
+        return;
+      }
+      // a date you corrected on the income entry itself may be the right one, so show the list
+      // first — above all where the money would change tax years
+      const esc = U.escapeHtml, crosses = m => U.yearOf(m.entry.date) !== U.yearOf(m.inv.paymentDate);
+      const n = moves.length, ny = moves.filter(crosses).length;
+      const ok = await UI.confirm(`Re-date ${n} income entr${n > 1 ? "ies" : "y"}?`,
+        `Each moves to its invoice's payment date.${ny ? ` <strong>${ny} would change tax year.</strong>` : ""} If the date on an income entry is the right one, cancel, open its invoice, and correct the payment date there.
+        <div style="max-height:220px;overflow:auto;margin-top:10px">${U.sortBy(moves, m => (crosses(m) ? 0 : 1)).map(m => `<div style="font-size:12.5px;padding:3px 0;border-bottom:1px dashed var(--border)">${esc(m.inv.invoiceNumber || "Invoice")} · ${esc(U.money(m.entry.amount))}: ${esc(U.fmtDate(m.entry.date))} → ${esc(U.fmtDate(m.inv.paymentDate))}${crosses(m) ? ` <strong style="color:var(--amber)">${U.yearOf(m.entry.date) || "?"} → ${U.yearOf(m.inv.paymentDate)}</strong>` : ""}</div>`).join("")}</div>`,
+        { confirmLabel: `Re-date ${n > 1 ? "them" : "it"}` });
+      if (!ok) return;
+      // (only what still is as it was listed: a sync may have corrected either date meanwhile)
+      const done = moves.filter(m => {
+        const inv = Store.get("invoice", m.inv.id), entry = Store.get("income", m.entry.id);
+        return inv && entry && inv.paymentDate === m.inv.paymentDate && entry.date === m.entry.date && Store.update("income", entry.id, { date: inv.paymentDate });
+      }).length;
+      out.innerHTML = `<div style="font-size:13px;font-weight:700;color:${done ? "var(--green)" : "var(--amber)"}">${done ? `✓ Re-dated ${done} income entr${done > 1 ? "ies" : "y"} to match invoice payment dates.` : "Nothing changed."}${done < n ? ` ${n - done} left alone — in a locked tax year, or changed meanwhile.` : ""}</div>` + undatedNote;
+      if (done) UI.toast(`Updated ${done} income date${done > 1 ? "s" : ""}`, "success");
+      App.refreshNav();
     });
     // backfill: read the inspection state off each work order's loss-location address
     g("#st-fix-states").addEventListener("click", () => {
@@ -492,8 +550,7 @@ Views.settings = {
       // don't say IRS mileage or expenses yet, and IRS-mileage jobs that can't have a trip
       // (no loss location to route to, or a trip date in a locked tax year).
       const woList = ws => U.escapeHtml(ws.slice(0, 8).map(w => w.woNumber || "(unnumbered)").join(", ")) + (ws.length > 8 ? ` and ${ws.length - 8} more` : "");
-      const missingTrip = () => Store.all("workOrder").filter(w => w.travelMethod === SCHEMA.travelMethods.MILEAGE &&
-        WO.isPaid(w) && !Store.state.mileage.some(m => m.workOrderId === w.id));
+      const missingTrip = () => Store.all("workOrder").filter(w => w.travelMethod === SCHEMA.travelMethods.MILEAGE && WO.tripReady(w));
       const tripLocked = w => Store.isYearLocked(U.yearOf(WO.tripDateFor(w)));
       const travelNotes = () => {
         const undecided = WO.travelChoicePending().length;
@@ -551,13 +608,10 @@ Views.settings = {
       btn.disabled = false; btn.textContent = "Check for updates";
     });
     g("#st-dupes").addEventListener("click", () => {
-      const dupes = Store.findDuplicates();
-      if (!dupes.length) {
-        g("#st-health-out").innerHTML = `<div style="font-size:13px;color:var(--green);font-weight:700">✓ No duplicates detected.</div>`;
-        return;
-      }
-      g("#st-health-out").innerHTML = `<div style="font-size:12.5px;color:var(--text-2)">${dupes.length} possible duplicate pair(s) — reviewing them now.</div>`;
-      DataHealth.openDuplicates();
+      const all = Store.findDuplicates({ includeIgnored: true }), open = all.filter(p => !p.ignored).length;
+      if (!open) g("#st-health-out").innerHTML = `<div style="font-size:13px;color:var(--green);font-weight:700">✓ No duplicates detected.${all.length ? ` ${all.length} pair${all.length > 1 ? "s" : ""} you kept can be looked at again.` : ""}</div>`;
+      else g("#st-health-out").innerHTML = `<div style="font-size:12.5px;color:var(--text-2)">${open} possible duplicate pair${open > 1 ? "s" : ""} — reviewing ${open > 1 ? "them" : "it"} now.</div>`;
+      if (all.length) DataHealth.openDuplicates();   // (a pair kept by mistake can be undone there)
     });
     g("#st-fix-paid").addEventListener("click", () => {
       const n = Invoices.needingPaymentInfo().length;
@@ -573,12 +627,14 @@ Views.settings = {
     g("#st-reset").addEventListener("click", async () => {
       const ok = await UI.confirm("Erase everything?",
         "This permanently deletes <strong>all</strong> clients, work orders, invoices, income, expenses, mileage, receipts, assets, contractors, tax data, settings, and the audit log from this browser. Export a backup first!" +
-        (Sync.config.enabled ? "<br><br><strong>Sync is on.</strong> This erases this device only and turns sync off here — otherwise the next sync would pull everything straight back. Your other devices and the private data repo keep their copy. You'll need your GitHub token to turn sync back on." : ""),
+        (Sync.config.enabled ? "<br><br><strong>Sync is on.</strong> This erases this device only and turns sync off here — otherwise the next sync would pull everything straight back. Your other devices and the private data repo keep their copy. You'll need your GitHub token to turn sync back on." : "") +
+        (Inbox.supported() ? "<br><br>Ledger is disconnected from the job folders too, or it would add every job back. The folders themselves aren't touched." : ""),
         { danger: true, confirmLabel: "Erase all data", requireText: "DELETE" });
       if (!ok) return;
       const syncWasOn = Sync.config.enabled;
       if (syncWasOn) Sync.disable();   // first: resetAll() fires the save listeners that schedule a sync
-      Store.resetAll(); Sync.forgetLastSync(); UI.clearListState(); WO.reseedArrivals();
+      if (Inbox.supported()) await Inbox.disconnect().catch(() => {});
+      Store.resetAll(); Sync.forgetLastSync(); UI.clearListState(); WO.reseedArrivals(); IncomeMap.forget();
       UI.toast(syncWasOn ? "This device cleared — sync turned off here" : "All data cleared");
       App.go("dashboard");
     });

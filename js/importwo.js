@@ -229,6 +229,8 @@ const ImportWO = (() => {
       ["dateOfLoss", "Date of loss"], ["insuredName", "Insured name"], ["lossLocation", "Loss location"]]) {
       if (!presets[key]) warnings.push(`${label} not found — check the form.`);
     }
+    // (first in the list: only the first one is shown in full, and nothing on the form gives this one away)
+    if (!toISO(get("Today's Date"))) warnings.unshift("Order date not found, so Date Assigned was set to today — check it.");
     if (!flatFee && feeType !== "T&E") warnings.push("Fee amount not found — enter it manually.");
     if (lossLocation && !lossState) warnings.push("State not recognized in the loss location — set the field state so the income lands on the right state return.");
     return { presets, warnings, fields: f };
@@ -241,13 +243,15 @@ const ImportWO = (() => {
     }
     const { presets, warnings } = parseFCGA(text);
 
-    // duplicate check
-    const dup = Store.all("workOrder").find(w =>
-      (presets.projectNumber && w.projectNumber === presets.projectNumber) ||
-      (presets.claimNumber && w.claimNumber === presets.claimNumber));
+    // Duplicate check, by work order (P) number. One claim can bring several jobs, each with its
+    // own P#, so a matching claim number only counts when one of the two has no P# to go by.
+    const numbers = w => [w.woNumber, w.projectNumber].map(Store.plainNumber).filter(Boolean);
+    const mine = numbers(presets);
+    const dup = Store.all("workOrder").find(w => numbers(w).some(n => mine.includes(n))) ||
+      (presets.claimNumber && Store.all("workOrder").find(w => w.claimNumber === presets.claimNumber && !(mine.length && numbers(w).length)));
     if (dup) {
-      const ok = await UI.confirm("Possible duplicate",
-        `A work order with this project/claim number already exists: <strong>${U.escapeHtml(dup.woNumber || dup.projectNumber || "")}</strong> (${U.escapeHtml(dup.status)}). Import anyway?`,
+      const ok = await UI.confirm("Already on file?",
+        `<strong>${U.escapeHtml(dup.woNumber || dup.projectNumber || "A job with this claim number")}</strong> is already in your work orders (${U.escapeHtml(dup.status)}). Import this one as well?`,
         { confirmLabel: "Import anyway" });
       if (!ok) return;
     }
@@ -261,8 +265,9 @@ const ImportWO = (() => {
           const dataUrl = await Store.Attachments.fileToDataUrl(sourceFile);
           const attId = U.uid("att");
           await Store.Attachments.put({ id: attId, name: sourceFile.name, type: sourceFile.type || "application/pdf", dataUrl });
-          Store.add("receipt", {
-            date: saved.dateAssigned || U.todayISO(),
+          const day = saved.dateAssigned;
+          const doc = Store.add("receipt", {
+            date: day && !Store.isYearLocked(U.yearOf(day)) ? day : U.todayISO(),   // (a locked year takes nothing new)
             vendor: "FCG Associates (FCGA)",
             amount: null, status: "Attached",
             reference: sourceFile.name,
@@ -270,6 +275,7 @@ const ImportWO = (() => {
             attachmentId: attId, attachmentName: sourceFile.name,
             notes: `Original work order PDF for ${saved.woNumber || saved.projectNumber || "job"}.`,
           });
+          if (!doc) { Store.Attachments.delete(attId).catch(() => {}); return; }
           UI.toast("Original PDF attached to the job's documents", "success");
         } catch (e) { console.warn("Could not attach source PDF:", e); }
       },

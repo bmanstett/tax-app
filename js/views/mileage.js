@@ -45,7 +45,7 @@ const Mileage = (() => {
     woSel.addEventListener("change", () => {
       const w = Store.get("workOrder", woSel.value);
       if (w) {
-        m.body.querySelector("#qt-dest").value = (w.lossLocation || "").split("\n")[0];
+        m.body.querySelector("#qt-dest").value = WO.lossAddress(w);
         m.body.querySelector("#qt-purpose").value = `${w.jobType || "Site"} inspection — ${w.woNumber || ""} ${w.claimNumber ? "claim " + w.claimNumber : ""}`.trim();
       }
     });
@@ -73,13 +73,14 @@ const Mileage = (() => {
       const miles = Number(m.body.querySelector("#qt-miles").value);
       if (!dest || !miles) { UI.toast("Destination and miles are required", "error"); return; }
       const w = Store.get("workOrder", woSel.value);
-      Store.add("mileage", {
+      const trip = Store.add("mileage", {
         date: U.todayISO(), tripType: "Inspection", startLocation: Store.state.settings.homeBase || "Home office",
         destination: dest, miles, roundTrip: m.body.querySelector("#qt-round").checked,
         businessPurpose: m.body.querySelector("#qt-purpose").value.trim(),
         workOrderId: w ? w.id : "", clientId: w ? w.clientId : "",
         reimbursable: w ? !!w.mileageAllowed : false,
       });
+      if (!trip) return;   // refused (the notice says why): what was typed stays
       UI.toast(`Trip logged — ${U.num(miles, 1)} mi ≈ ${U.money(miles * Store.mileageRateOn(U.todayISO()))}`, "success");
       m.close(); App.rerender();
     });
@@ -122,7 +123,7 @@ Views.mileage = {
 
     el.innerHTML = UI.pageHeader("Mileage & Vehicle",
       `Business miles at ${t.mileageRateText} for ${year} (set rates in Settings). <strong>Commuting and personal miles are not business mileage</strong> — log business trips only.`,
-      `<button class="btn" id="mi-export">⬇️ Export log</button>
+      `${App.yearPickerHtml()}<button class="btn" id="mi-export">⬇️ Export log</button>
        <button class="btn" id="mi-quick">⚡ Quick trip</button>
        <button class="btn btn-primary" id="mi-add">＋ Log Trip</button>`) + `
       <div class="stat-grid" style="grid-template-columns:repeat(auto-fill,minmax(170px,1fr))">
@@ -154,7 +155,7 @@ Views.mileage = {
             { value: "reimb", label: "Reimbursable, unbilled" },
           ], apply: (r, v) => v === "incomplete"
             ? (!String(r.businessPurpose || "").trim() || !String(r.destination || "").trim())
-            : (r.reimbursable && !r.reimbursed) },
+            : Store.awaitsBilling(r) },
       ],
       columns: [
         { label: "Date", value: r => U.fmtDate(r.date), sortVal: r => r.date || "" },
@@ -165,7 +166,7 @@ Views.mileage = {
         { label: "Est. deduction", html: r => U.money(Store.tripDeduction(r)), sortVal: Store.tripDeduction, num: true },
         { label: "Flags", html: r => [
             (!String(r.businessPurpose || "").trim() || !String(r.destination || "").trim()) ? UI.badge("Incomplete", "red") : "",
-            r.reimbursable && !r.reimbursed ? UI.badge("Bill client", "amber") : "",
+            Store.awaitsBilling(r) ? UI.badge("Bill client", "amber") : "",
             r.roundTrip ? UI.badge("RT", "slate") : "",
             r.autoLogged ? UI.badge("Auto", "purple") : "",
           ].join(" ") },
@@ -182,7 +183,7 @@ Views.mileage = {
         <div class="record-card-meta">
           ${(!String(r.businessPurpose || "").trim() || !String(r.destination || "").trim()) ? UI.badge("Incomplete", "red") : ""}
           ${r.workOrderId ? UI.badge(Store.woLabel(r.workOrderId), "slate") : ""}
-          ${r.reimbursable && !r.reimbursed ? UI.badge("Bill client", "amber") : ""}
+          ${Store.awaitsBilling(r) ? UI.badge("Bill client", "amber") : ""}
           ${r.autoLogged ? UI.badge("Auto — check the route", "purple") : ""}
         </div>
       </div>`,

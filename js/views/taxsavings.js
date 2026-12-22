@@ -94,7 +94,9 @@ const TaxSavings = (() => {
       <div class="card-sub">The few facts the books can't know. They sharpen every estimate on this page, save as you go, and sync with your other device.</div>
       <div class="ts-profile-grid">
         ${f("Filing status", sel("filing", [["", "Not answered"], ["single", "Single / head of household"], ["joint", "Married filing jointly"]]), "Sets the income line where the 20% business-income deduction starts to shrink.")}
-        ${f("Top federal bracket", sel("fedMarginalPct", [[10, "10%"], [12, "12%"], [22, "22%"], [24, "24%"], [32, "32%"], [35, "35%"], [37, "37%"]]), "The rate on your last dollar of taxable income. For 2026: 22% starts at $50,400 single / $100,800 joint; 24% at $105,700 / $211,400; 32% at $201,775 / $403,550.")}
+        ${f("Top federal bracket", sel("fedMarginalPct", [[10, "10%"], [12, "12%"], [22, "22%"], [24, "24%"], [32, "32%"], [35, "35%"], [37, "37%"]]), "The rate on your last dollar of taxable income. " + (year >= 2027
+          ? "For 2027: 22% starts at $52,025 single / $104,050 joint; 24% at $109,125 / $218,250; 32% at $208,325 / $416,650."
+          : "For 2026: 22% starts at $50,400 single / $100,800 joint; 24% at $105,700 / $211,400; 32% at $201,775 / $403,550."))}
         ${f("State rate %", numIn("data-pf", "stateMarginalPct", p.stateMarginalPct, "5.75", 0.05), "Virginia's top rate is 5.75%.")}
         ${f("Your age", numIn("data-pf", "age", p.age, "e.g. 48"), "Unlocks catch-up contributions (50+, 55+, 60–63).")}
         ${f(`Expected ${year} net profit`, numIn("data-yf", "expectedNetProfit", yf.expectedNetProfit, "leave blank to use this year's pace"), "Only if you know better than the pace so far.")}

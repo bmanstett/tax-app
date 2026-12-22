@@ -15,15 +15,17 @@ Views.dashboard = {
     const d = Store.yearData(year);
     const wos = S.workOrders;
     const openWOs = wos.filter(w => SCHEMA.woOpenStatuses.includes(w.status));
-    const unbilledWOs = wos.filter(w => w.status === "Submitted");
+    const unbilledWOs = wos.filter(WO.isUnbilled);
     const closedWOs = wos.filter(w => ["Paid", "Closed"].includes(w.status));
     const pendingWOs = wos.filter(WO.isPendingInvoice);
-    const pendingFees = U.sum(pendingWOs, WO.expectedFee);
-    const outstanding = S.invoices.filter(i => ["Sent", "Partial", "Overdue"].includes(i.status) && Store.invoiceBalance(i) > 0.005);
+    const pendingFees = U.sum(pendingWOs, WO.pendingFee);
+    const outstanding = S.invoices.filter(Invoices.isOutstanding);
     const overdue = outstanding.filter(Store.invoiceIsOverdue);
-    const paidInv = d.invoices.filter(i => i.status === "Paid");
-    const reimbUnbilled = U.sum(d.expenses.filter(e => e.reimbursable && !e.reimbursed), e => e.amount) +
-      U.sum(d.mileage.filter(m => m.reimbursable && !m.reimbursed), m => Store.tripDeduction(m) + (Number(m.parking) || 0) + (Number(m.tolls) || 0));
+    const paidIn = Store.invoiceMoneyIn(year);   // by the day each payment arrived, whenever it was billed
+    const loss = Store.lossSummary(year);        // work done that was never paid — in none of the income figures
+    const toBill = { exp: d.expenses.filter(Store.awaitsBilling), mi: d.mileage.filter(Store.awaitsBilling) };
+    const reimbUnbilled = U.sum(toBill.exp, e => e.amount) +
+      U.sum(toBill.mi, m => Store.tripDeduction(m) + (Number(m.parking) || 0) + (Number(m.tolls) || 0));
     const missingReceipts = d.expenses.filter(e => !e.receiptStatus || e.receiptStatus === "Missing").length;
 
     const cpa = Alerts.cpaScore(year);
@@ -36,12 +38,13 @@ Views.dashboard = {
     const mLabels = months.map(U.monthLabel);
     const incByM = months.map(m => U.sum(d.income.filter(r => U.monthKey(r.date) === m), r => r.amount));
     const expByM = months.map(m => U.sum(d.expenses.filter(r => U.monthKey(r.date) === m), r => Store.expenseDeductibleAmt(r)));
-    const netByM = months.map((_, i) => U.round2(incByM[i] - expByM[i]));
+    const driveByM = months.map(m => U.sum(d.mileage.filter(r => U.monthKey(r.date) === m), Store.tripDeduction));
+    const netByM = months.map((_, i) => U.round2(incByM[i] - expByM[i] - driveByM[i]));   // (adds up to the net-profit tile)
     const milesByM = months.map(m => U.sum(d.mileage.filter(r => U.monthKey(r.date) === m), r => r.miles));
 
-    const incByClient = Object.entries(U.groupBy(d.income, r => r.clientId ? Store.clientName(r.clientId) : (r.sourceOther || "Other")))
+    const incByClient = Object.entries(U.groupBy(d.income, r => Store.clientName(Store.incomeClientId(r)) || r.sourceOther || "Other"))
       .map(([name, rs]) => ({ name, value: U.sum(rs, r => r.amount) }));
-    const incByService = Object.entries(U.groupBy(d.income.filter(r => r.serviceType), r => r.serviceType))
+    const incByService = Object.entries(U.groupBy(d.income.filter(Store.incomeServiceType), Store.incomeServiceType))
       .map(([name, rs]) => ({ name, value: U.sum(rs, r => r.amount) }));
     const expByCat = Object.entries(U.groupBy(d.expenses, r => r.category || "Uncategorized"))
       .map(([name, rs]) => ({ name, value: U.sum(rs, r => r.amount) }));
@@ -55,19 +58,19 @@ Views.dashboard = {
       aging[bucket] += bal;
     }
 
-    /* ---- profit per job / effective hourly rate ---- */
-    const jobProfit = wos.filter(w => !["Cancelled"].includes(w.status)).map(w => {
-      const L = WO.linked(w);
-      const inc = U.sum(L.income, r => r.amount) || U.sum(L.invoices, Store.invoiceTotal);
-      const exp = U.sum(L.expenses.filter(e => !(e.reimbursable && e.reimbursed)), e => e.amount);
-      const mi = U.sum(L.mileage.filter(m => !(m.reimbursable && m.reimbursed)), Store.tripDeduction);
-      const profit = U.round2(inc - exp - mi);
-      const hrs = Number(w.actualHours) || 0;
-      return { wo: w, profit, inc, ehr: hrs > 0 ? U.round2(profit / hrs) : null };
-    }).filter(j => j.inc > 0);
+    /* ---- profit per job / effective hourly rate ----
+       Jobs money came in for in this year, and this year's losses. An invoice that hasn't been
+       paid isn't profit yet. */
+    const jobProfit = wos.filter(w => WO.isLoss(w) ? loss.jobs.includes(w) : WO.jobIncome(w).some(i => U.yearOf(i.date) === year && Store.received(i)))
+      .map(w => { const f = WO.jobFinancials(w); return { wo: w, profit: f.profit, ehr: f.ehr, loss: WO.isLoss(w) }; })
+      .filter(j => j.profit || !j.loss);
 
-    const dueQ = SCHEMA.quarterDueDates(year);
-    const paidByQ = q => U.sum(d.taxPayments.filter(p => p.quarter === q), p => p.amount);
+    // January's payment is last year's Q4: it's due while this page already shows the new year
+    const now = new Date().getFullYear();
+    const dueQ = [...(year === now ? SCHEMA.quarterDueDates(year - 1).filter(q => q.q === "Q4" && U.daysFromToday(q.due) >= -10) : []), ...SCHEMA.quarterDueDates(year)];
+    // (the federal payment: a state one doesn't settle the IRS's)
+    const paidByQ = q => U.sum(S.taxPayments.filter(p => Number(p.taxYear) === q.year && p.quarter === q.q && Alerts.isFederal(p)), p => p.amount);
+    const per = year === now ? "YTD" : String(year);   // "so far this year", or the year that was picked
 
     /* ---- where each tile lands: its page, filtered to exactly the records it counts ----
        link(key, lists) registers the list filters for a tile / attention line and returns
@@ -76,15 +79,15 @@ Views.dashboard = {
     const LINKS = {};
     const link = (key, lists) => { if (!lists) return ""; LINKS[key] = lists; return key; };
     // unbilled reimbursables live in two lists — open the one that actually has some
-    const reimbExp = d.expenses.filter(e => e.reimbursable && !e.reimbursed).length, reimbMi = d.mileage.filter(m => m.reimbursable && !m.reimbursed).length;
+    const reimbExp = toBill.exp.length, reimbMi = toBill.mi.length;
     const reimbInMileageOnly = !reimbExp && reimbMi > 0;
 
     el.innerHTML = `
       ${UI.pageHeader("Dashboard", `${S.settings.businessName} — tax year <strong>${year}</strong>. Figures are organizer estimates, not tax advice.`, App.yearPickerHtml())}
 
       <div class="stat-grid">
-        ${UI.statCard({ label: "YTD Gross Income", value: U.money(t.grossIncome), color: "green", icon: "💵", onClickRoute: "income", link: link("income", { "inc-list": { filters: { yr } } }) })}
-        ${UI.statCard({ label: "YTD Expenses (deductible est.)", value: U.money(t.deductibleExpenses), sub: `+ ${U.money(t.mileageDeduction)} est. mileage`, color: "red", icon: "💳", onClickRoute: "expenses", link: link("expenses", { "exp-list": { filters: { yr } } }) })}
+        ${UI.statCard({ label: `${per} Gross Income`, value: U.money(t.grossIncome), sub: `money received in ${year}`, color: "green", icon: "💵", onClickRoute: "income", link: link("income", { "inc-list": { filters: { yr } } }) })}
+        ${UI.statCard({ label: `${per} Expenses (deductible est.)`, value: U.money(t.deductibleExpenses), sub: `+ ${U.money(t.mileageDeduction)} est. mileage`, color: "red", icon: "💳", onClickRoute: "expenses", link: link("expenses", { "exp-list": { filters: { yr } } }) })}
         ${UI.statCard({ label: "Estimated Net Profit", value: U.money(t.netProfit), sub: "before CPA adjustments", color: "accent", icon: "📈" })}
         ${(() => {
           // (guarded: a launch that mixed this file with an older page must still draw the dashboard)
@@ -97,13 +100,14 @@ Views.dashboard = {
         })()}
         ${UI.statCard({ label: "Total Tax Reserve (est.)", value: U.money(t.totalReserve), sub: `SE ${U.money(t.seTax, { cents: false })} · Fed ${U.money(t.fedReserve, { cents: false })} · State ${U.money(t.stateReserve, { cents: false })}`, color: "purple", icon: "🏛️", onClickRoute: "taxes" })}
         ${UI.statCard({ label: "Pending Fees (not yet invoiced)", value: U.money(pendingFees), sub: `${pendingWOs.length} work order(s) awaiting invoice`, color: "purple", icon: "⏳", onClickRoute: "workorders", link: link("pending", { "wo-list": { filters: { flag: "pending" } } }) })}
-        ${UI.statCard({ label: "Outstanding Invoices", value: U.money(U.sum(outstanding, Store.invoiceBalance)), sub: `${outstanding.length} open · ${overdue.length} overdue`, color: overdue.length ? "red" : "blue", icon: "🧾", onClickRoute: "invoices", link: link("outstanding", { "inv-list": { filters: { status: "open" } } }) })}
+        ${UI.statCard({ label: "Outstanding Invoices", value: U.money(U.sum(outstanding, Store.invoiceBalance)), sub: `${outstanding.length} open · ${overdue.length} overdue · not income until paid`, color: overdue.length ? "red" : "blue", icon: "🧾", onClickRoute: "invoices", link: link("outstanding", { "inv-list": { filters: { status: "open" } } }) })}
         ${UI.statCard({ label: "Work Orders", value: `${openWOs.length} open`, sub: `${unbilledWOs.length} unbilled · ${closedWOs.length} closed`, color: "teal", icon: "📋", onClickRoute: "workorders", link: link("openwos", { "wo-list": { filters: { status: SCHEMA.woOpenStatuses } } }) })}
-        ${UI.statCard({ label: "Business Miles (YTD)", value: U.num(t.mileageMiles, 0), sub: `≈ ${U.money(t.mileageDeduction)} deduction @ ${t.mileageRateText}`, color: "amber", icon: "🚗", onClickRoute: "mileage", link: link("miles", { "mi-list": { filters: { yr } } }) })}
+        ${UI.statCard({ label: `Business Miles (${per})`, value: U.num(t.mileageMiles, 0), sub: `≈ ${U.money(t.mileageDeduction)} deduction @ ${t.mileageRateText}`, color: "amber", icon: "🚗", onClickRoute: "mileage", link: link("miles", { "mi-list": { filters: { yr } } }) })}
         ${UI.statCard({ label: "Unbilled Reimbursables", value: U.money(reimbUnbilled), sub: reimbExp && reimbMi ? `${reimbExp} expense${reimbExp === 1 ? "" : "s"} (opens these) + ${reimbMi} trip${reimbMi === 1 ? "" : "s"} on Mileage` : "expenses + mileage not yet invoiced", color: "amber", icon: "↩️", onClickRoute: reimbInMileageOnly ? "mileage" : "expenses",
           link: link("reimb", reimbInMileageOnly ? { "mi-list": { filters: { yr, flag: "reimb" } } } : { "exp-list": { filters: { yr, flag: "reimb" } } }) })}
         ${UI.statCard({ label: "Missing Receipts", value: String(missingReceipts), sub: missingReceipts ? "fix before year-end" : "all clear 🎉", color: missingReceipts ? "red" : "green", icon: "📎", onClickRoute: "expenses", link: link("noreceipt", { "exp-list": { filters: { yr, flag: "noreceipt" } } }) })}
-        ${UI.statCard({ label: "Paid Invoices (YTD)", value: String(paidInv.length), sub: U.money(U.sum(paidInv, i => Number(i.amountPaid) || 0)), color: "green", icon: "✅", onClickRoute: "invoices", link: link("paidinv", { "inv-list": { filters: { status: "Paid", yr } } }) })}
+        ${UI.statCard({ label: `Invoices Paid in ${year}`, value: String(paidIn.invoices.length), sub: `${U.money(paidIn.total)} received`, color: "green", icon: "✅", onClickRoute: "invoices", link: link("paidinv", { "inv-list": { filters: { paidyr: yr } } }) })}
+        ${loss.jobs.length ? UI.statCard({ label: `Work Not Paid in ${year}`, value: U.money(loss.amount), sub: `${loss.jobs.length} job${loss.jobs.length === 1 ? "" : "s"} marked as a loss · never counted as income`, color: "red", icon: "📉", onClickRoute: "workorders", link: link("loss", { "wo-list": { filters: { flag: "loss:" + year } } }) }) : ""}
       </div>
 
       <div class="grid-23">
@@ -117,22 +121,23 @@ Views.dashboard = {
           </div>
           <div class="card">
             <div class="card-title">📈 Monthly net profit</div>
+            <div class="card-sub">Income received minus estimated deductible expenses and mileage</div>
             ${Charts.lineChart({ labels: mLabels, series: [{ name: "Net profit", color: "#0ea5e9", values: netByM }] })}
           </div>
           <div class="grid-2">
             <div class="card">
               <div class="card-title">🏢 Income by client</div>
-              ${Charts.donut({ items: incByClient, centerLabel: "YTD income" })}
+              ${Charts.donut({ items: incByClient, centerLabel: `${per} income` })}
             </div>
             <div class="card">
               <div class="card-title">🧰 Income by service type</div>
-              ${incByService.length ? Charts.hbar({ items: incByService }) : UI.emptyState({ icon: "🧰", title: "No service types yet", sub: "Set a service type on income entries" })}
+              ${incByService.length ? Charts.hbar({ items: incByService }) : UI.emptyState({ icon: "🧰", title: "No service types yet", sub: "It comes from each paid job's service type" })}
             </div>
           </div>
           <div class="grid-2">
             <div class="card">
               <div class="card-title">💳 Expenses by category</div>
-              ${Charts.donut({ items: expByCat, centerLabel: "YTD spend" })}
+              ${Charts.donut({ items: expByCat, centerLabel: `${per} spend` })}
             </div>
             <div class="card">
               <div class="card-title">🚗 Mileage by month</div>
@@ -146,11 +151,11 @@ Views.dashboard = {
             </div>
             <div class="card">
               <div class="card-title">💼 Profit per job</div>
-              <div class="card-sub">Income minus job-linked costs${jobProfit.some(j => j.ehr != null) ? " · effective $/hr where hours logged" : ""}</div>
+              <div class="card-sub">Jobs with money received in ${year}: what each has made so far, over all years${jobProfit.some(j => j.ehr != null) ? " · effective $/hr where hours logged" : ""}</div>
               ${jobProfit.length ? Charts.hbar({ items: U.sortBy(jobProfit, j => j.profit, -1).map(j => ({
-                name: `${j.wo.woNumber || "WO"} — ${Store.clientName(j.wo.clientId)}`,
-                value: j.profit, sub: j.ehr != null ? `${U.money(j.ehr, { cents: false })}/hr` : "" })) })
-              : UI.emptyState({ icon: "💼", title: "No completed jobs yet", sub: "Profit appears once income is linked to work orders" })}
+                name: `${j.wo.woNumber || "WO"} — ${Store.clientName(j.wo.clientId)}`, color: j.profit < 0 ? "#ef4444" : undefined,
+                value: j.profit, sub: [j.loss ? "loss" : "", j.ehr != null ? `${U.money(j.ehr, { cents: false })}/hr` : ""].filter(Boolean).join(" · ") })) })
+              : UI.emptyState({ icon: "💼", title: `No jobs paid in ${year} yet`, sub: "A job appears once its payment is in" })}
             </div>
           </div>
         </div>
@@ -189,16 +194,16 @@ Views.dashboard = {
 
           <div class="card">
             <div class="card-title">🏛️ Quarterly estimated taxes — ${year}</div>
-            <div class="card-sub">Reserve estimate vs. payments logged. Confirm amounts with your CPA.</div>
+            <div class="card-sub">Reserve estimate vs. payments logged. Each quarter shows its federal payment. Confirm amounts with your CPA.</div>
             ${Charts.gaugeBar(t.taxPaymentsMade, t.totalReserve, { label: "Reserve funded" })}
             <div style="margin-top:12px">
               ${dueQ.map(q => {
-                const paid = paidByQ(q.q);
+                const paid = paidByQ(q);
                 const dd = U.daysFromToday(q.due);
                 const status = paid > 0 ? UI.badge(`Paid ${U.money(paid, { cents: false })}`, "green")
                   : dd < 0 ? UI.badge("Not logged", "red")
                   : dd <= 21 ? UI.badge(`Due in ${dd}d`, "amber") : UI.badge("Upcoming", "slate");
-                return `<div class="score-line"><span><strong>${q.q}</strong> · due ${U.fmtDate(q.due)}</span><span>${status}</span></div>`;
+                return `<div class="score-line"><span><strong>${q.q}${q.year === year ? "" : ` of ${q.year}`}</strong> · due ${U.fmtDate(q.due)}</span><span>${status}</span></div>`;
               }).join("")}
             </div>
             <button class="btn btn-sm" style="margin-top:10px" data-route="taxes">Open tax planner →</button>

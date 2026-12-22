@@ -13,6 +13,8 @@
      • stamps job.json so the agent knows the tracker is up to date;
      • asks, for each new job, how its travel counts (IRS mileage or
        expenses) — the app's own question; nothing of it goes into job.json.
+   A job you delete in the app stays deleted: its folder is left out until
+   you ask for it back (Settings → Ledger) or FCGA re-sends the work order.
    A job folder and a tracker record are matched by project number (P#)
    only. FCGA gives every assignment its own P#, even a second or third
    report on a claim it has worked before, so the same claim number on a
@@ -62,10 +64,13 @@ const Inbox = (() => {
   let root = null;          // FileSystemDirectoryHandle for "Work Orders"
   let running = null;       // the scan in progress (a Promise), so a second one never starts beside it
   let lastScanAt = 0;
-  let last = null;          // { at, imported: [...], needsPermission, error }
-  let loud = false;         // "Check now": report every expense-file problem, not just new ones
-  const warnedTwice = new Set();   // P#s already reported as sitting in two job folders
-  const warnedFiles = new Set();   // expense-file problems already reported this session
+  let last = null;          // { at, imported, problems, leftOut, needsPermission, error }
+  let loud = false;         // "Check now": report every problem again, not just new ones
+  let problems = [];        // what this scan couldn't take, and why (Settings lists it)
+  let leftOut = [];         // jobs this scan left out because they were deleted in the app
+  const warned = new Set(); // problems already reported this session
+  const wanted = new Set(); // deleted P#s the user has asked to have back
+  const recent = [];        // what came in since the app was opened, newest first
 
   const supported = () => typeof window.showDirectoryPicker === "function";
 
@@ -156,6 +161,60 @@ const Inbox = (() => {
     return Store.all("workOrder").find(w => pnOf(w.projectNumber) === pn) || null;
   }
 
+  /** P# → when its work order was deleted in the app, on any device (deletion marks sync, and so
+      does the audit trail — which is trimmed as it grows, so both are read). */
+  const deletedJobs = () => Store.cached("deletedJobs", () => {
+    const out = new Map();
+    const note = (pn, at) => { if (pn && !(out.get(pn) >= at)) out.set(pn, at); };
+    for (const t of Store.state.tombstones || []) if (t.type === "workOrder" && t.projectNumber) note(pnOf(t.projectNumber), t.at);
+    for (const a of Store.state.auditLog || []) {
+      if (a.action !== "deleted" || a.recordType !== "workOrder") continue;
+      const c = (a.changes || []).find(x => x.field === "projectNumber");
+      // (deletions noted by earlier builds have only the label: "P#10001", "P#10001 - Supplemental")
+      const lead = /^\s*P\s*#?\s*(\d+)/i.exec(a.recordLabel || "");
+      note(c ? pnOf(c.from) : lead ? lead[1] : Store.plainNumber(a.recordLabel), a.at);
+    }
+    return out;
+  });
+
+  /** The FCGA revisions this record hasn't had yet. Each lists what changed from the version before
+      it, so when two came in since the last look, both count. (Only the last one used to: a fee
+      raised in the first and a phone number fixed in the second left the old fee.) */
+  function unseenRevisions(job, w) {
+    const revs = job.revisions || [];
+    if (!w.intakeKey) return revs;   // entered by hand, and only now meeting its folder
+    const had = (Store.state.auditLog || []).find(a => a.recordType === "workOrder" && a.recordId === w.id &&
+      (a.action === "created" || (a.changes || []).some(c => c.field === "intakeKey" && c.to === w.intakeKey)));
+    const since = Date.parse((had && had.at) || w.createdAt || "");
+    const later = revs.filter(r => Date.parse(r.at) > since);
+    return later.length ? later : revs.slice(-1);
+  }
+  /** Those revisions as one change per field: every value it had on the way, and what it is now. */
+  function revisedFields(job, w) {
+    const out = new Map();
+    for (const rev of unseenRevisions(job, w)) for (const c of rev.changes || []) {
+      if (!FIELDS.includes(c.field)) continue;
+      const f = out.get(c.field) || { field: c.field, olds: [] };
+      f.olds.push(c.old);
+      f.now = c.new;
+      out.set(c.field, f);
+    }
+    return [...out.values()];
+  }
+
+  /** Something Ledger couldn't take: listed in Settings for as long as it's so, and said once per
+      session (every time on "Check now"). */
+  function warnOnce(where, r) {
+    problems.push(r);
+    const k = `${where}|${r.text}`;
+    if (warned.has(k) && !loud) return null;
+    warned.add(k);
+    return r;
+  }
+
+  /** Field names as the work-order form shows them, for messages. */
+  const labels = keys => keys.map(k => (SCHEMA.fields.workOrder.find(f => f.key === k) || { label: k }).label).join(", ");
+
   const blank = v => v === undefined || v === null || v === "";
   const same = (a, b) => (blank(a) && blank(b)) || String(a) === String(b);
 
@@ -186,8 +245,12 @@ const Inbox = (() => {
     if (!name) return false;
     const already = Store.all("receipt").some(r => r.workOrderId === workOrder.id && r.reference === name);
     if (already) return false;
-    // This PDF already filed by Ledger under a different P#? Move that receipt here.
     const pn = pnOf(workOrder.projectNumber);
+    // This job's own copy, left behind when its record was deleted: take it back rather than store it twice.
+    const left = Store.all("receipt").find(r => r.reference === name && r.workOrderId && !Store.get("workOrder", r.workOrderId) &&
+      /\(filed by intake/.test(r.notes || "") && pnOf(r.notes) === pn);
+    if (left && Store.canUpdate("receipt", left, { workOrderId: workOrder.id }) && Store.update("receipt", left.id, { workOrderId: workOrder.id })) return "attached";
+    // This PDF already filed by Ledger under a different P#? Move that receipt here.
     const misfiled = Store.all("receipt").find(r => r.reference === name && r.workOrderId !== workOrder.id &&
       /\(filed by intake\)/.test(r.notes || "") && (() => {
         const other = Store.get("workOrder", r.workOrderId);
@@ -207,8 +270,10 @@ const Inbox = (() => {
       const dataUrl = await Store.Attachments.fileToDataUrl(file);
       const attId = U.uid("att");
       await Store.Attachments.put({ id: attId, name, type: file.type || "application/pdf", dataUrl });
+      // (a December job filed after its year was locked: the PDF is dated the day it came in)
+      const day = workOrder.dateAssigned || "";
       const rec = Store.add("receipt", {
-        date: workOrder.dateAssigned || U.todayISO(),
+        date: day && !Store.isYearLocked(U.yearOf(day)) ? day : U.todayISO(),
         vendor: "FCG Associates (FCGA)",
         amount: null, status: "Attached",
         reference: name,
@@ -216,6 +281,7 @@ const Inbox = (() => {
         attachmentId: attId, attachmentName: name,
         notes: `Work order PDF for ${workOrder.woNumber || workOrder.projectNumber || "job"} (filed by intake).`,
       });
+      if (!rec) await Store.Attachments.delete(attId).catch(() => {});   // refused: don't keep a file nothing points to
       return rec ? "attached" : false;
     } catch (e) {
       console.warn("Inbox: could not attach", name, e);
@@ -231,6 +297,10 @@ const Inbox = (() => {
     const existing = findExisting(wo);
     const now = U.nowISO();
     const stamp = U.fmtDate ? U.fmtDate(U.todayISO()) : U.todayISO();
+    /* Changes to a record made here on Ledger's own account are "background" ones: they count as
+       just newer than the copy they were made from, not as made now. An edit typed on the phone and
+       not yet here still wins when the two meet, and the next scan applies Ledger's part again. */
+    const background = { background: true };
 
     // Repair: the record is tied to another P#'s job folder. Only the old claim-number
     // match could do that (it filed P#21688 onto P#21548 and then flipped the record
@@ -241,7 +311,8 @@ const Inbox = (() => {
       const patch = { intakeKey: key, jobFolder: path };
       const notes = tidyNotes(existing.internalNotes);
       if (notes !== null) patch.internalNotes = notes;
-      if (!Store.update("workOrder", existing.id, patch)) return { kind: "error", label: existing.woNumber, text: "year is locked — could not re-link" };
+      if (!Store.canUpdate("workOrder", existing, patch) || !Store.update("workOrder", existing.id, patch, background))
+        return warnOnce(path, { kind: "error", label: existing.woNumber, text: "its tax year is locked, so it could not be re-linked to its own job folder" });
       await markLogged(dir, job, now, existing.woNumber);
       await agentLog(dir, `re-linked ${existing.woNumber} to its own job folder (it had been tied to P#${folderPN(wrong)}'s folder by the claim-number mix-up fixed 2026-09-29)`);
       return { kind: "fixed", label: existing.woNumber, text: `re-linked to its own job folder (was P#${folderPN(wrong)}'s)` };
@@ -254,12 +325,20 @@ const Inbox = (() => {
       if (existing.jobFolder !== path) patch.jobFolder = path;
       const notes = tidyNotes(existing.internalNotes);
       if (notes !== null) patch.internalNotes = notes;
-      if (Object.keys(patch).length) Store.update("workOrder", existing.id, patch);
+      if (Object.keys(patch).length && Store.canUpdate("workOrder", existing, patch)) Store.update("workOrder", existing.id, patch, background);
       if (!(job.pipeline && job.pipeline.trackerLogged)) await markLogged(dir, job, now, existing.woNumber);
       return null;
     }
 
     if (!existing) {
+      // It was in the tracker, and was deleted there: leave it out. (It used to be back within
+      // minutes, as a new job.) Work FCGA has re-sent since then comes in.
+      const pn = pnOf(wo.projectNumber), gone = deletedJobs().get(pn);
+      const resent = gone && (job.revisions || []).some(r => Date.parse(r.at) > Date.parse(gone));
+      if (gone && !resent && !wanted.has(pn) && job.pipeline && job.pipeline.trackerLogged) {
+        leftOut.push({ pn, label: wo.woNumber || `P#${pn}`, who: wo.insuredName || "", at: gone });
+        return null;
+      }
       const vals = {};
       for (const f of FIELDS) if (!blank(wo[f])) vals[f] = wo[f];
       const s = Store.state.settings;
@@ -275,30 +354,38 @@ const Inbox = (() => {
         jobFolder: path,
         internalNotes: `Filed automatically from the FCGA email on ${stamp}. Job folder: Work Orders/${path}`,
       });
-      const rec = Store.add("workOrder", vals);
-      if (!rec) return { kind: "error", label: vals.woNumber, text: "year is locked — not added" };
+      const rec = Store.canAdd("workOrder", vals) && Store.add("workOrder", vals);
+      if (!rec) return warnOnce(path, { kind: "error", label: vals.woNumber, text: "its tax year is locked, so it was not added. Unlock the year on the Taxes page, then press Check now" });
+      wanted.delete(pn);
       const pdf = await attachPdf(dir, job, rec);
       await markLogged(dir, job, now, rec.woNumber);
       await agentLog(dir, `added ${rec.woNumber} to the Tax App (status New, ${
         pdf && pdf.startsWith("moved") ? `work-order PDF ${pdf}, where it had been filed by mistake` : pdf ? "work-order PDF attached" : "work-order PDF not attached"})`);
-      return { kind: "new", label: rec.woNumber, text: `${rec.insuredName || ""} — ${rec.lossLocation || ""}` };
+      return { kind: "new", label: rec.woNumber, text: `${rec.insuredName || ""} — ${rec.lossLocation || ""}${gone ? " (you had deleted this job)" : ""}` };
     }
 
-    // existing record: apply the latest FCGA revision where the record still matches the old value
-    const rev = (job.revisions || []).slice(-1)[0];
+    // existing record: apply what FCGA has revised where the record still matches the old value
     const patch = {}, applied = [], kept = [];
-    for (const c of (rev && rev.changes) || []) {
-      if (!FIELDS.includes(c.field)) continue;
-      const cur = existing[c.field];
-      if (same(cur, c.new)) continue;
-      if (same(cur, c.old) || blank(cur)) { patch[c.field] = c.new; applied.push(c.field); }
-      else kept.push(`${c.field}: FCGA now says "${c.new}", your record has "${cur}" (left as is)`);
+    for (const f of revisedFields(job, existing)) {
+      const cur = existing[f.field];
+      if (same(cur, f.now)) continue;
+      if (blank(cur) || f.olds.some(old => same(cur, old))) { patch[f.field] = f.now; applied.push(f.field); }
+      else kept.push(`${f.field}: FCGA now says "${f.now}", your record has "${cur}" (left as is)`);
     }
     const lines = [];
     if (applied.length) lines.push(`FCGA revision applied ${stamp}: ${applied.join(", ")}.`);
     if (kept.length) lines.push(`FCGA revision ${stamp} — check: ${kept.join("; ")}.`);
     if (lines.length) patch.internalNotes = [existing.internalNotes, ...lines].filter(Boolean).join("\n");
-    Store.update("workOrder", existing.id, { ...patch, intakeKey: key, jobFolder: path });
+    Object.assign(patch, { intakeKey: key, jobFolder: path });
+    if (!Store.canUpdate("workOrder", existing, patch) || !Store.update("workOrder", existing.id, patch, background)) {
+      // Refused: its tax year is locked. Never announced as applied; noted in the job's log once.
+      const what = applied.join(", ") || "the work order";
+      if (!(job.pipeline && job.pipeline.trackerLogged)) {
+        await markLogged(dir, job, now, existing.woNumber);
+        await agentLog(dir, `did not apply the FCGA revision to ${existing.woNumber} (${what}): its tax year is locked in the Tax App`);
+      }
+      return warnOnce(path, { kind: "error", label: existing.woNumber, text: `FCGA changed ${labels(applied) || "the work order"}, but this job's tax year is locked, so your record was not changed. Unlock the year on the Taxes page, then press Check now` });
+    }
     const attached = await attachPdf(dir, job, existing);
     await markLogged(dir, job, now, existing.woNumber);
     if (!applied.length && !kept.length && !attached) return null;
@@ -311,7 +398,8 @@ const Inbox = (() => {
       kind: kept.length ? "check" : "revised",
       label: existing.woNumber,
       text: applied.length || kept.length
-        ? [applied.length ? `updated ${applied.join(", ")}` : "", kept.length ? `${kept.length} change(s) need your review` : ""].filter(Boolean).join("; ")
+        ? [applied.length ? `FCGA changed ${labels(applied)}, and your record is updated` : "",
+          kept.length ? `${labels(kept.map(k => k.split(":")[0]))} left as you had it. FCGA's version is in the job's internal notes` : ""].filter(Boolean).join(". ")
         : "new work-order PDF attached",
     };
   }
@@ -329,13 +417,7 @@ const Inbox = (() => {
     }
   }
 
-  /** A problem with one expense file, said once per session (every time on "Check now"). */
-  function warnOnce(where, r) {
-    const k = `${where}|${r.text}`;
-    if (warnedFiles.has(k) && !loud) return null;
-    warnedFiles.add(k);
-    return r;
-  }
+
 
   /** Writes "ledger": { loggedAt, expenseId | billId } into the Crew's file, so it is never read again. */
   async function stampFile(dir, name, data, at, ids) {
@@ -364,16 +446,17 @@ const Inbox = (() => {
 
     // What the expense form would refuse, Ledger refuses too.
     const amount = Number(exp.amount);
-    const problems = [];
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(exp.date || ""))) problems.push("date (YYYY-MM-DD)");
-    if (blank(exp.vendor)) problems.push("vendor");
-    if (!(amount > 0)) problems.push("amount");
-    if (!SCHEMA.expenseCategoryNames.includes(exp.category)) problems.push(`category "${exp.category || ""}" (use one of the app's categories)`);
-    if (!blank(exp.paymentMethod) && !SCHEMA.paymentMethods.includes(exp.paymentMethod)) problems.push(`payment method "${exp.paymentMethod}"`);
-    if (!blank(exp.receiptStatus) && !SCHEMA.receiptStatuses.some(s => s.value === exp.receiptStatus)) problems.push(`receipt status "${exp.receiptStatus}"`);
+    const fix = [];
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(exp.date || ""))) fix.push("date (YYYY-MM-DD)");
+    if (blank(exp.vendor)) fix.push("vendor");
+    if (!(amount > 0)) fix.push("amount");
+    if (!SCHEMA.expenseCategoryNames.includes(exp.category)) fix.push(`category "${exp.category || ""}" (use one of the app's categories)`);
+    if (!blank(exp.paymentMethod) && !SCHEMA.paymentMethods.includes(exp.paymentMethod)) fix.push(`payment method "${exp.paymentMethod}"`);
+    if (!blank(exp.receiptStatus) && !SCHEMA.receiptStatuses.some(s => s.value === exp.receiptStatus)) fix.push(`receipt status "${exp.receiptStatus}"`);
     const pct = Number(exp.businessUsePct);
-    if (!blank(exp.businessUsePct) && !(pct >= 0 && pct <= 100)) problems.push(`business-use % "${exp.businessUsePct}" (0–100)`);
-    if (problems.length) return warnOnce(where, { kind: "check", label: name, text: `not logged — fix ${problems.join(", ")}` });
+    if (!blank(exp.businessUsePct) && !(pct >= 0 && pct <= 100)) fix.push(`business-use % "${exp.businessUsePct}" (0–100)`);
+    if (fix.length) return warnOnce(where, { kind: "check", label: name, text: `not logged — fix ${fix.join(", ")}` });
+    if (!Store.canAdd("expense", { date: exp.date })) return warnOnce(where, { kind: "error", label: name, text: `tax year ${U.yearOf(exp.date)} is locked — not added` });
 
     // A named receipt must be in the same folder; until it is, the expense waits.
     let file = null;
@@ -400,7 +483,10 @@ const Inbox = (() => {
         vals.workOrderId = wo.id;
         if (wo.clientId) vals.clientId = wo.clientId;
         linked = ` · linked to ${wo.woNumber || `P#${pn}`}`;
-      } else linked = ` · P#${pn} isn't in the tracker, so it isn't linked`;
+      } else if (pn) {
+        linked = ` · P#${pn} isn't in the tracker, so it isn't linked`;
+        vals.notes = [vals.notes, `Filed for P#${pn}, which wasn't in the tracker.`].filter(Boolean).join("\n");   // so it isn't lost with the notice
+      }
     }
 
     if (file) {
@@ -452,15 +538,16 @@ const Inbox = (() => {
     if (existing) { await stampFile(dir, name, data, now, { billId: existing.id }); return null; }
 
     const amount = Number(bill.amount);
-    const problems = [];
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(bill.date || ""))) problems.push("date (YYYY-MM-DD)");
-    if (blank(bill.utility)) problems.push("utility");
-    if (!(amount > 0)) problems.push("amount");
-    if (!SCHEMA.utilityServices.includes(bill.service)) problems.push(`service "${bill.service || ""}" (one of ${SCHEMA.utilityServices.join(", ")})`);
-    if (!blank(bill.billMonth) && !/^\d{4}-\d{2}$/.test(String(bill.billMonth))) problems.push(`bill month "${bill.billMonth}" (YYYY-MM)`);
-    if (!blank(bill.dueDate) && !/^\d{4}-\d{2}-\d{2}$/.test(String(bill.dueDate))) problems.push(`due date "${bill.dueDate}" (YYYY-MM-DD)`);
-    if (!blank(bill.receiptStatus) && !SCHEMA.receiptStatuses.some(s => s.value === bill.receiptStatus)) problems.push(`receipt status "${bill.receiptStatus}"`);
-    if (problems.length) return warnOnce(where, { kind: "check", label: name, text: `not logged — fix ${problems.join(", ")}` });
+    const fix = [];
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(bill.date || ""))) fix.push("date (YYYY-MM-DD)");
+    if (blank(bill.utility)) fix.push("utility");
+    if (!(amount > 0)) fix.push("amount");
+    if (!SCHEMA.utilityServices.includes(bill.service)) fix.push(`service "${bill.service || ""}" (one of ${SCHEMA.utilityServices.join(", ")})`);
+    if (!blank(bill.billMonth) && !/^\d{4}-\d{2}$/.test(String(bill.billMonth))) fix.push(`bill month "${bill.billMonth}" (YYYY-MM)`);
+    if (!blank(bill.dueDate) && !/^\d{4}-\d{2}-\d{2}$/.test(String(bill.dueDate))) fix.push(`due date "${bill.dueDate}" (YYYY-MM-DD)`);
+    if (!blank(bill.receiptStatus) && !SCHEMA.receiptStatuses.some(s => s.value === bill.receiptStatus)) fix.push(`receipt status "${bill.receiptStatus}"`);
+    if (fix.length) return warnOnce(where, { kind: "check", label: name, text: `not logged — fix ${fix.join(", ")}` });
+    if (!Store.canAdd("officeBill", { date: bill.date })) return warnOnce(where, { kind: "error", label: name, text: `tax year ${U.yearOf(bill.date)} is locked — not added` });
 
     // A named bill copy must be in the same folder; until it is, the bill waits.
     let file = null;
@@ -530,7 +617,8 @@ const Inbox = (() => {
             const r = await applyOfficeBill(h2, `${path}/${n2}`, name, data);
             if (r) out.push(r);
           } catch (e) {
-            out.push({ kind: "error", label: name, text: e.message || String(e) });
+            const r = warnOnce(`${path}/${n2}/${name}`, { kind: "error", label: name, text: e.message || String(e) });
+            if (r) out.push(r);
           }
         }
       }
@@ -548,7 +636,8 @@ const Inbox = (() => {
           const r = await applyExpense(handle, path, name, data);
           if (r) out.push(r);
         } catch (e) {
-          out.push({ kind: "error", label: name, text: e.message || String(e) });
+          const r = warnOnce(`${path}/${name}`, { kind: "error", label: name, text: e.message || String(e) });
+          if (r) out.push(r);
         }
       }
     }
@@ -579,16 +668,27 @@ const Inbox = (() => {
       lock => (lock ? fn() : last));
   }
 
+  /** Let a sync that's under way land first: what it brings in may already hold these jobs, or
+      newer versions of them. (A scan that got ahead of it added a second copy of a job entered on
+      the phone, and wrote over a status set there.) */
+  async function afterSync(maxMs) {
+    const until = Date.now() + maxMs;
+    while (typeof Sync !== "undefined" && Sync.busy && Date.now() < until) await new Promise(r => setTimeout(r, 250));
+  }
+
   async function scanOnce({ interactive = false } = {}) {
     if (!root) root = await loadRoot();
     if (!root) return last;
     let perm = await root.queryPermission({ mode: "readwrite" });
     if (perm !== "granted" && interactive) perm = await root.requestPermission({ mode: "readwrite" });
     if (perm !== "granted") {
-      last = { at: U.nowISO(), imported: [], needsPermission: true };
+      last = { at: U.nowISO(), imported: [], problems: [], leftOut: [], needsPermission: true };
       return last;
     }
+    await afterSync(interactive ? 6000 : 15000);
     loud = interactive;
+    problems = [];
+    leftOut = [];
     const imported = [];
     try {
       const jobs = [], places = new Map();   // P# → the job folders that carry it
@@ -605,30 +705,37 @@ const Inbox = (() => {
         const pn = pnOf((job.workOrder || {}).projectNumber);
         const where = places.get(pn) || [];
         if (where.length > 1) {
-          if (!warnedTwice.has(pn)) {
-            warnedTwice.add(pn);
-            imported.push({ kind: "check", label: `P#${pn}`, text: `is in ${where.length} job folders (${where.join("; ")}); left alone until there is one` });
-          }
+          const r = problems.some(p => p.pn === pn) ? null
+            : warnOnce(`P#${pn}`, { kind: "check", pn, label: `P#${pn}`, text: `is in ${where.length} job folders (${where.join("; ")}); left alone until there is one` });
+          if (r) imported.push(r);
           continue;
         }
         try {
           const r = await applyJob(handle, path, job);
           if (r) imported.push(r);
         } catch (e) {
-          imported.push({ kind: "error", label: path, text: e.message || String(e) });
+          const r = warnOnce(path, { kind: "error", label: path, text: e.message || String(e) });
+          if (r) imported.push(r);
         }
       }
       // expenses the Crew filed in CYxx\Receipts — a problem here never holds up the job folders
       try {
         imported.push(...await scanReceipts(root));
       } catch (e) {
-        imported.push({ kind: "error", label: "Receipts", text: e.message || String(e) });
+        const r = warnOnce("Receipts", { kind: "error", label: "Receipts", text: e.message || String(e) });
+        if (r) imported.push(r);
       }
-      last = { at: U.nowISO(), imported, needsPermission: false };
+      last = { at: U.nowISO(), imported, problems, leftOut, needsPermission: false };
       if (imported.length) {
-        const head = imported.slice(0, 3).map(r => `${r.label} (${r.kind})`).join(", ");
-        UI.toast(`📥 Ledger: ${head}${imported.length > 3 ? ` +${imported.length - 3} more` : ""}`,
-          imported.some(r => r.kind === "error" || r.kind === "check") ? "error" : "success", 7000);
+        recent.unshift(...imported.filter(r => !problems.includes(r)).map(r => ({ ...r, at: last.at })));
+        recent.length = Math.min(recent.length, 12);
+        // what needs a look comes first, with the reason: its label alone said nothing
+        const isTrouble = r => r.kind === "error" || r.kind === "check";
+        const bad = imported.some(isTrouble);
+        const head = U.sortBy(imported, r => (isTrouble(r) ? 0 : 1)).slice(0, bad ? 2 : 3)
+          .map(r => (isTrouble(r) ? `${r.label}: ${U.truncate(r.text, 110)}` : `${r.label} (${r.kind})`));
+        UI.toast(`📥 Ledger: ${head.join(bad ? " · " : ", ")}${imported.length > head.length ? ` +${imported.length - head.length} more` : ""}${problems.length ? " (listed in Settings → Ledger)" : ""}`,
+          bad ? "error" : "success", bad ? 9000 : 7000);
         App.rerenderIfIdle();
         // new jobs get the IRS-mileage-or-expenses question at the next idle moment — a Tax App
         // matter only; job.json, the agent log and the P# matching above are untouched by it
@@ -638,7 +745,7 @@ const Inbox = (() => {
       }
     } catch (e) {
       console.warn("Inbox scan failed:", e);
-      last = { at: U.nowISO(), imported, error: e.message || String(e) };
+      last = { at: U.nowISO(), imported, problems, leftOut, error: e.message || String(e) };
       if (interactive) UI.toast("Inbox check failed: " + last.error, "error", 6000);
     }
     return last;
@@ -654,6 +761,12 @@ const Inbox = (() => {
     }
     root = h;
     await saveRoot(h);
+    return scan({ interactive: true });
+  }
+
+  /** A job that was deleted in the app, wanted back after all: add it again from its folder. */
+  function addBack(pn) {
+    wanted.add(String(pn));
     return scan({ interactive: true });
   }
 
@@ -677,9 +790,11 @@ const Inbox = (() => {
   }
 
   return {
-    init, scan, choose, disconnect, supported,
+    init, scan, choose, disconnect, supported, addBack,
     /** The watched folder's name, or null when none is set on this computer. */
     async folderName() { if (!root) root = await loadRoot(); return root ? (root.name || "Work Orders") : null; },
     get last() { return last; },
+    /** What Ledger brought in since the app was opened, newest first (up to 12). */
+    get recent() { return recent; },
   };
 })();
