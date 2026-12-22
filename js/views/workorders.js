@@ -195,7 +195,8 @@ const WO = (() => {
         if (status !== "Loss") { changeStatus(w, status, { onDone, asked: true, also: patch }); return; }
         if (took) Store.update("workOrder", w.id, { status: liveInvoices(w).length ? "Invoiced" : "Submitted", ...patch });   // owed again, until the loss is confirmed
         App.rerender();
-        openLoss(w, { onDone });
+        // (given up after a payment was taken back: the page that asked still shows the job as Paid)
+        openLoss(w, { onDone, onCancel: took && onDone ? () => onDone(Store.get("workOrder", w.id) || w) : null });
       } });
       return;
     }
@@ -345,12 +346,26 @@ const WO = (() => {
     const left = Math.max(U.round2(Number(w.lossAmount) - came), 0);
     if (Store.update("workOrder", w.id, { lossAmount: left })) UI.toast(`${w.woNumber || "The job"}: ${U.money(came)} came in after all — ${U.money(left)} is still a loss`, "success", 6000);
   }
+  /** …and the other way: income logged for a lost job was deleted or lowered, so that much is a
+      loss after all. */
+  function moreLost(id, gone) {
+    const w = Store.get("workOrder", id);
+    if (!w || !isLoss(w) || w.lossAmount == null || !(gone > 0.005)) return;
+    const lost = U.round2(Number(w.lossAmount) + gone);
+    if (Store.update("workOrder", w.id, { lossAmount: lost })) UI.toast(`${w.woNumber || "The job"}: ${U.money(gone)} didn't come in after all — ${U.money(lost)} is a loss again`, "success", 6000);
+  }
+  /** An income entry that sat on a job with no invoice was deleted, or moved off the job. */
+  function incomeLeftJob(was) {
+    const w = was && was.workOrderId && !was.invoiceId && !isBonus(was) && Store.received(was) ? Store.get("workOrder", was.workOrderId) : null;
+    if (w && !liveInvoices(w).length) moreLost(w.id, Number(was.amount) || 0);
+  }
   /** Income was logged for a job that has no invoice to follow it. A job that only waited for this
       money is paid now; one marked as a loss got paid after all, or lost less. */
   function incomeForJob(i, was) {
     const w = i.workOrderId ? Store.get("workOrder", i.workOrderId) : null;
     if (!w || i.invoiceId || isBonus(i) || !Store.received(i) || liveInvoices(w).length) return;
     const came = U.round2((Number(i.amount) || 0) - (was && was.workOrderId === w.id && !was.invoiceId ? Number(was.amount) || 0 : 0));
+    if (was && came < -0.005 && !isBonus(was) && Store.received(was)) moreLost(w.id, -came);   // lowered: that much is lost after all
     if (!(came > 0.005)) return;
     const lost = isLoss(w) ? Number(w.lossAmount) || 0 : 0;
     if (lost && came < lost - 0.005) { lessLost(w.id, came); return; }
@@ -369,12 +384,14 @@ const WO = (() => {
   }
 
   /** Mark a job as a loss: when, how much, why. Any open invoice is written off with it. */
-  function openLoss(w, { onDone } = {}) {
+  function openLoss(w, { onDone, onCancel } = {}) {
     w = Store.get("workOrder", w.id) || w;
     const esc = U.escapeHtml;
     const open = openInvoices(w), got = U.round2(U.sum(jobIncome(w), i => i.amount));
+    let marked = false;
     const m = UI.modal({
       title: `📉 Mark ${esc(w.woNumber || "this job")} as a loss`,
+      onClose: () => { if (!marked && onCancel) onCancel(); },   // Cancel, the X or Escape
       body: `
         <p class="loss-intro">For work you did that can't be invoiced, or was invoiced and won't be paid. It stops asking for an invoice and is listed with the year's losses.</p>
         <div class="form-grid">
@@ -416,6 +433,7 @@ const WO = (() => {
       });
       if (!saved) { refused(w); return; }
       const alsoInvoices = !!(q("ls-inv") && q("ls-inv").checked);
+      marked = true;
       m.close();
       afterLoss(saved, { writeOff: alsoInvoices });
       App.rerender();
@@ -497,9 +515,17 @@ const WO = (() => {
           if (!vals.lossDate) vals.lossDate = U.todayISO();
           const bad = (!before || before.lossDate !== vals.lossDate) && lossDateProblem(vals.lossDate);
           if (bad) { UI.toast(bad, "error", 5000); return false; }
-          if (vals.lossAmount == null && now("Loss")) vals.lossAmount = amountAtStake({ ...(before || {}), ...vals }) || null;
+          if (vals.lossAmount == null) vals.lossAmount = amountAtStake({ ...(before || {}), ...vals }) || null;   // (also on a job that was a loss already: the box says a blank means this)
         } else if (before && isLoss(before)) Object.assign(vals, NO_LOSS);
-        if (!String(vals.projectNumber || "").trim()) vals.projectNumber = projectFromWO(vals);
+        // A corrected P# takes its Project # along while that is still only the copy made from the
+        // old number: Ledger finds a job's folder by Project # alone, so a stale one had the job
+        // added a second time. (A job already tied to its folder keeps the number its folder gave it.)
+        const typedPN = String(vals.projectNumber || "").trim(), fromWO = projectFromWO(vals), fromOld = before ? projectFromWO(before) : "";
+        if (!typedPN) vals.projectNumber = fromWO;
+        else if (fromWO && fromOld && fromWO !== fromOld && Store.plainNumber(typedPN) === fromOld) {
+          if (!before.jobFolder && !before.intakeKey) vals.projectNumber = fromWO;
+          else UI.toast(`Project # is still ${typedPN}, and Ledger finds this job's folder by it. If P#${fromWO} is the right number, correct Project # too.`, "error", 8000);
+        }
         const saved = rec ? Store.update("workOrder", rec.id, vals) : Store.add("workOrder", vals);
         if (!saved) {   // refused — the form stays open with what was typed
           if (rec && !Store.get("workOrder", rec.id)) UI.toast("This work order no longer exists — it was deleted (possibly on your other device)", "error", 5000);
@@ -785,10 +811,11 @@ const WO = (() => {
     try { localStorage.setItem(SKIP_KEY, JSON.stringify(next.slice(-300))); } catch (e) { /* full — no matter */ }
   }
   const skipClear = () => { try { localStorage.removeItem(SKIP_KEY); } catch (e) { /* no matter */ } };
-  /* The network or the map service failed (offline, a 408/429, a 5xx): that says nothing about
-     the address, so the job is left for the next launch instead of being parked. Other
-     refusals (a 400 or 403, an address that can't be found) still park, as before. */
-  const routeErrorIsTransient = e => !navigator.onLine || e instanceof TypeError ||
+  /* The network or the map service failed (offline, a 408/429, a 5xx, or neither address lookup
+     would answer): that says nothing about the address, so the job is left for the next launch
+     instead of being parked. Other refusals (a 400 or 403 from the routing, an address that
+     can't be found) still park, as before. */
+  const routeErrorIsTransient = e => !navigator.onLine || e instanceof TypeError || !!(e && e.lookupDown) ||
     /failed \((408|429|5\d\d)\)/.test(String((e && e.message) || ""));
 
   /** Work through every paid job missing its mileage, one at a time.
@@ -845,6 +872,11 @@ const WO = (() => {
       entered before this existed, imported, or synced in from another device. */
   async function autoMileageSweep() {
     if (!navigator.onLine || !routeStart()) return null;   // offline, or no office address to route from
+    // Let the launch sync land first: the other device may have logged these trips already, and a
+    // sweep that got ahead of it logged the same drive a second time. (Ledger waits the same way.)
+    const until = Date.now() + 15000;
+    while (typeof Sync !== "undefined" && Sync.busy && Date.now() < until) await new Promise(r => setTimeout(r, 250));
+    if (!navigator.onLine) return null;   // the connection went while waiting
     const todo = pendingAutoMileage().filter(w => !skipList().some(x => x.id === w.id));
     if (!todo.length) return null;
     UI.toast(`🚗 Logging round-trip mileage for ${todo.length} paid job${todo.length > 1 ? "s" : ""}…`, "default", 4000);
@@ -1502,7 +1534,10 @@ const WO = (() => {
     });
     m.body.querySelector("#wo-status-track").addEventListener("click", e => {
       const status = e.target.closest("[data-status]")?.getAttribute("data-status");
-      if (!status || status === w.status) return;
+      if (!status) return;
+      // (against what is stored: a page left behind by a change made elsewhere is redrawn, not ignored)
+      const cur = Store.get("workOrder", w.id) || w;
+      if (status === cur.status) { if (cur.status !== w.status) { m.close(); openDetail(cur); } return; }
       changeStatus(w, status, { onDone: nw => { m.close(); openDetail(nw); } });
     });
     m.body.querySelector("#wo-actions").addEventListener("click", e => {
@@ -1547,7 +1582,7 @@ const WO = (() => {
 
   return { openEditor, openDetail, duplicate, createInvoiceFrom, warnings, jobFinancials, jobIncome, feeText, linked, changeStatus, openStatusSheet, expectedFee, isPendingInvoice, isUnbilled, tripNotLogged, missingTrips,
     openLoss, undoLoss, isLoss, isSettled, tripReady, sharedDrive, driveOwner, NO_LOSS, billingState, calcRouteMileageReimb, mileageBillRate, stateSource, stateSplitText,
-    pendingFee, lostInvoices, lessLost, incomeForJob, amountAtStake, paidNoIncome,
+    pendingFee, lostInvoices, lessLost, moreLost, incomeLeftJob, incomeForJob, amountAtStake, paidNoIncome,
     lossAddress, routeAddress, openDirections, isPaid, tripDateFor, pendingAutoMileage, autoLogMileage, autoLogMileageOnPaid, backfillPaidMileage, autoMileageSweep, skipList, skipClear, routeStart,
     needsTravelChoice, travelChoicePending, travelText, chooseTravel, openTravelChooser, openTravelExpense,
     noticeArrivals, reseedArrivals, seedArrivals, askWhenIdle, flushTravelAsk };

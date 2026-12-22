@@ -57,7 +57,9 @@ as an off-device backup with full history (every sync is a git commit).
   either side, or every five minutes as a safety net. Tap the ☁️ in the mobile top bar to force one.
 - **How conflicts resolve:** merged per record — the newest edit of each work order/expense/etc.
   wins; deletions on one device propagate to the others (tombstones). Nothing is ever
-  overwritten wholesale.
+  overwritten wholesale. A contractor's payments are merged one by one, so a payment recorded
+  on the phone and another recorded on the computer are both kept (a corrected payment keeps
+  its correction, a deleted one stays deleted).
 - **Settings:** the device that saved Settings last wins. A new install's blank profile never
   does: a device turning sync on for the first time takes the synced profile, keeping only the
   changes made on it since (say, one tax assumption) when they're newer.
@@ -96,7 +98,7 @@ Clear it anytime: **Settings → Clear ALL data**, then start fresh.
 | **Income Map** | Where the money comes from: every job's loss location on a map, sized by **income received** or by **number of claims**, for one year or all of them, with a ranked list by county or city (see below) |
 | **Assets** | Equipment purchases flagged for depreciation / Section 179 CPA review |
 | **Home Office** | Square footage, simplified/actual-method inputs, CPA notes, and the house's **utility bills** (electric, gas, water, internet) with a month-by-month coverage grid and the office's share — organizer only; the bills never enter expenses |
-| **Contractors** | Payments, W-9 status, automatic $600 1099-NEC flagging (payments mirror into expenses) |
+| **Contractors** | Payments, W-9 status, automatic 1099-NEC flagging at the year's threshold (payments mirror into expenses). Tap a payment to correct or delete it: its expense entry is corrected or deleted with it |
 | **Taxes** | Quarterly estimated payment tracker with due dates, configurable reserve percentages, year-end checklist, **year lock** |
 | **Tax Savings** | Every legal way to lower this year's taxable income that fits your books — ranked by what it's worth, each with the authority, the paperwork that makes it hold up, and the line not to cross (see below) |
 | **Reports** | 20+ printable reports incl. the **CPA Year-End Packet** and **IRS Audit-Readiness Packet** (Print → Save as PDF) |
@@ -147,7 +149,8 @@ date, the amount that never came in, and why. The job then stops asking for an i
 invoice is written off, and it's listed under **Work not paid** for that year on the dashboard, in
 Reports, and in the CPA packet. **↩︎ Not a loss after all**, or picking another status, undoes it and
 the invoice is owed again. A payment that turns up later is recorded as usual: in full it clears the
-loss, and part of it makes the loss that much smaller.
+loss, and part of it makes the loss that much smaller. It works the other way too: delete or lower
+that income entry and the amount goes back into the loss.
 
 It doesn't lower your taxes: on the cash basis the fee was never income, so there is nothing to
 deduct for it (Treas. Reg. §1.166-1(e)). The job's own costs — miles, supplies — still count.
@@ -159,19 +162,43 @@ numbers are never called duplicates**, however alike they are: one carrier often
 for two jobs on the same day. Reports of the same job number twice, and entries that match with no job
 to tell them apart, still come up side by side in **Settings → Data health**. Deleting one of a pair
 moves whatever was linked to it onto the one you keep, along with a payment or a billing mark only the
-deleted one had.
+deleted one had. If the one you keep can't take those over because its tax year is locked, nothing is
+deleted and the app says so. Deleting an extra income entry that its invoice was counting asks whether
+the invoice is still paid, as deleting it on the Income page does.
 
 ## Income Map
 
-**Money → 🗺️ Income Map** puts every job on a map at its loss location. Switch between **Income**
-(money received) and **Claims** (jobs assigned), and between the tax year in view and all years.
-Jobs close together share a circle until you zoom in; tap one to see its jobs. The list beside it
-ranks the counties and cities. Jobs that can't be placed are listed underneath with their amounts,
-so the map and your income always add up.
+**Money → 🗺️ Income Map** puts every job on a map at its loss location, so you can see where the
+work, and the money, comes from. Switch between **Income** (money received) and **Claims** (jobs
+assigned), between the tax year in view and all years, and narrow it to one job type or one client.
 
-To place a job, only its loss address goes to OpenStreetMap's free lookup (the service the mileage
-tool already uses), once per address and one a second. The spots stay on the device; they aren't
-synced or backed up. The map pictures come from OpenStreetMap too, so the page needs a connection.
+- **Circles** are jobs: a bigger circle is more. Jobs close together share one until you zoom in.
+- **Shaded counties**: every county (or independent city) with work in it is outlined and shaded,
+  stronger where there is more. Point at one for its total; tap it for its jobs.
+- **Distance rings** around your office 🏠 (Settings → Home base, or the business address) show
+  how far out the work is. The ring button on the map turns them off.
+- The sentence above the map says where most of it comes from. The list beside it ranks the
+  counties and cities with each one's share, jobs, average per job and distance from the office,
+  and marks the areas that together make more than half.
+- **How far the work is** adds it up by straight-line distance from the office, not miles driven.
+- The arrows button fills the screen with the map; **Done** or Esc brings the page back.
+
+Jobs that can't be placed are listed underneath with their amounts, so the map and your income
+always add up; an office address that can't be found is listed there too, since without it there
+are no rings. **Look for it again** retries them. Placing carries on in the background, one address
+a second: start it, go and do something else, and it is done when you come back.
+
+The map works from the keyboard as well: arrow keys move it, plus and minus zoom, 0 shows every
+job, Enter on a circle opens its jobs and Esc closes them.
+
+To place a job, only its loss address goes to a free OpenStreetMap address lookup: OpenStreetMap's
+own, or Photon (run by komoot on the same map data) when that one isn't answering. The mileage tool
+uses the same lookups. The spot that comes back, never the address, then goes to the U.S. Census
+Bureau's public map service, which answers with the county and its outline. Each address is looked
+up once. Spots and outlines stay on the device; they aren't synced or backed up. The map pictures
+come from OpenStreetMap too (it is asked for the part of the map you are looking at), so the page
+needs a connection. A lookup that gets no answer is given up after a few seconds and tried again
+later; it never counts against the address.
 
 ## Tax Savings — legal ways to lower taxable income
 
@@ -426,9 +453,11 @@ Routing details:
   lists the jobs), or add a trip that long by hand if you really drove it. **📍 Calculate** in a
   trip form asks before using a route that long; on an invoice it's refused (type the amount).
 - **🚗 Add mileage** on a job dates the trip to its inspection; the form still lets you change it.
-- Distances come from free OpenStreetMap services (Nominatim + OSRM, no API key, one lookup a
-  second). When a street number isn't on the map it falls back to the street, then the town, and
-  says so in the trip notes — check those.
+- Distances come from free OpenStreetMap services (an address lookup + OSRM routing, no API key,
+  one lookup a second). When OpenStreetMap's own address lookup isn't answering, the app asks
+  Photon instead (komoot's free lookup on the same map data), and only takes an answer on the
+  street and in the town or ZIP you typed. When a street number isn't on the map it falls back to
+  the street, then the town, and says so in the trip notes — check those.
 - Auto-logged trips carry an **Auto** badge in the mileage list. Review them and correct the
   miles wherever you actually took a different route — they're an estimate, not a GPS track.
 - Paid jobs set to IRS mileage whose trip never got logged (synced in from the other device, or
@@ -465,7 +494,7 @@ the desktop.
 `js/version.js` holds the build stamp, and it's the only place to bump it:
 
 ```js
-const APP_BUILD = { version: "2026.12.21-1", notes: "What changed." };
+const APP_BUILD = { version: "2026.12.22-1", notes: "What changed." };
 ```
 
 Bump it, then `git push` — that's the deploy. Every open copy of the app re-fetches that file in

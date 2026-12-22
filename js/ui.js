@@ -129,12 +129,12 @@ const UI = (() => {
   /* ================= Schema-driven form builder ================= */
   /**
    * openForm(entityType, record, opts)
-   * opts: { title, onSave(values, modalApi), presets, deleteFn }
+   * opts: { title, label, onSave(values, modalApi), presets, deleteFn, deleteNote }
    * Returns modal api. record=null → create mode.
    */
   function openForm(entityType, record, opts = {}) {
     const fields = SCHEMA.fields[entityType];
-    const ent = SCHEMA.entities[entityType] || { label: entityType };
+    const ent = SCHEMA.entities[entityType] || { label: opts.label || entityType };   // (label: what a form for something that isn't a record of its own is called)
     const isNew = !record;
     /* The record can change while its form is open: a sync brings in the phone's edit, Ledger
        applies an FCGA revision. The form starts from the record as it is now (not the copy a
@@ -1107,6 +1107,19 @@ const UI = (() => {
   }
   /** Something typed on the page is still waiting to be saved. */
   const unsaved = () => [...document.querySelectorAll("#main [data-own-save] input, #main [data-own-save] select, #main [data-own-save] textarea")].some(touched);
+  /** Redraw the page (draw) without losing what is typed into its own-save boxes: each gets it
+      back, still unsaved, so the page's own Save button still writes it. For a redraw the typing
+      has nothing to do with (the year menu, a utility bill saved on the same page). */
+  function keepTyped(draw) {
+    const typed = [...document.querySelectorAll("#main [data-own-save] input[id], #main [data-own-save] select[id], #main [data-own-save] textarea[id]")]
+      .filter(touched).map(b => ({ id: b.id, value: b.value, checked: b.checked }));
+    draw();
+    for (const t of typed) {
+      const b = document.querySelector("#main [data-own-save] #" + CSS.escape(t.id));
+      if (!b || b.type === "file") continue;
+      if (b.type === "checkbox" || b.type === "radio") b.checked = t.checked; else b.value = t.value;
+    }
+  }
   /** What's wrong with the first box that was only half filled in (a date without its year, "1e" for
       a number), or "". Such a box reads as empty, and would be saved as blank. */
   function halfTyped(boxes) {
@@ -1118,7 +1131,7 @@ const UI = (() => {
   }
 
   return {
-    touched, settle, unsaved, halfTyped,
+    touched, settle, unsaved, keepTyped, halfTyped,
     toast, modal, confirm, badge, statusBadge, statCard, emptyState, pageHeader,
     detailGrid, openForm, listView, clearListState, moveListYears, withFreshLists, closeListPanels, sheet, disclaimerHtml, linkChip, viewAttachment, printDoc,
   };

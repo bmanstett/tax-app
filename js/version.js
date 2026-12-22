@@ -7,6 +7,6 @@
 "use strict";
 
 const APP_BUILD = {
-  version: "2026.12.21-1",
-  notes: "Income counts in the year it reaches you, every page moves to the new tax year by itself, jobs can be marked as a loss, different P numbers are no longer called duplicates, and there is a new Income Map.",
+  version: "2026.12.22-1",
+  notes: "Address lookups work again through a backup service, so the Income Map and automatic mileage are no longer stalled; addresses typed without commas, town-only addresses and county-road names are found too. The Income Map now shades counties, draws distance rings from your office, filters by job type or client, goes full screen and stays smooth with hundreds of jobs. A contractor payment can be corrected or deleted, a sync keeps the payments both devices recorded, and about thirty smaller faults two full reviews turned up are fixed.",
 };
