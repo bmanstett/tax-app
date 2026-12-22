@@ -17,9 +17,15 @@ SCHEMA.workOrderStatuses = [
   { value: "Invoiced",        color: "blue" },
   { value: "Paid",            color: "green" },
   { value: "Closed",          color: "slate" },
+  { value: "Loss",            color: "red" },     // work done that couldn't be billed or collected
   { value: "Cancelled",       color: "red" },
 ];
 SCHEMA.woOpenStatuses = ["New", "Review Documents", "Scheduled", "Inspected", "Report Drafting"];
+
+/* ---------- Why a job ended as a loss ---------- */
+SCHEMA.lossReasons = ["Client won't accept an invoice", "Claim withdrawn or cancelled after work was done",
+  "Not covered by the work order", "Missed the billing deadline", "Fee waived or work redone at no charge",
+  "Invoiced, but never paid", "Other"];
 
 SCHEMA.invoiceStatuses = [
   { value: "Draft",       color: "slate" },
@@ -132,6 +138,14 @@ SCHEMA.stateFromAddress = address => {
   const named = SCHEMA._stateNameRes.find(([, re]) => re.test(s));
   return named ? named[0] : "";
 };
+/** The state an address itself ends with ("…, VA 22152", "Fairfax VA", "…, Virginia"), or "".
+    A street named after one ("Maryland Ave, Alexandria") says nothing about where it is. */
+SCHEMA.stateAtEnd = address => {
+  const parts = String(address || "").split(/[,\n]/).map(s => s.trim()).filter(Boolean), last = parts.pop() || "";
+  const code = /(?:^|\s)([A-Z]{2})$/.exec(last);
+  if (code && SCHEMA._stateCodes.has(code[1])) return code[1];
+  return parts.length || /\d{5}(?:-\d{4})?$/.test(last) ? SCHEMA.stateFromAddress(", " + last) : "";
+};
 
 /* ---------- Expense categories → Schedule C-style mapping ----------
    scheduleC is the *organizer line* the CPA will map to; the app does
@@ -200,13 +214,31 @@ SCHEMA.nec1099Threshold = year => {
   return y <= 2025 ? 600 : y === 2026 ? 2000 : 2100;
 };
 
-/* ---------- IRS quarterly estimated tax due dates (typical) ---------- */
-SCHEMA.quarterDueDates = year => ([
-  { q: "Q1", period: `Jan 1 – Mar 31, ${year}`, due: `${year}-04-15` },
-  { q: "Q2", period: `Apr 1 – May 31, ${year}`, due: `${year}-06-15` },
-  { q: "Q3", period: `Jun 1 – Aug 31, ${year}`, due: `${year}-09-15` },
-  { q: "Q4", period: `Sep 1 – Dec 31, ${year}`, due: `${year + 1}-01-15` },
-]);
+/* ---------- IRS quarterly estimated tax due dates ----------
+   The 15th, or the next business day when that is a weekend or a legal holiday (IRC §7503):
+   Martin Luther King Jr. Day (third Monday of January), and DC's Emancipation Day (April 16,
+   or the weekday nearest it). Each row carries the tax year it pays — Q4 falls due in January
+   of the next one. */
+SCHEMA.taxDueDate = (year, month) => {
+  const d = new Date(Date.UTC(year, month - 1, 15));
+  const off = () => {
+    const day = d.getUTCDate(), wd = d.getUTCDay();
+    if (wd === 0 || wd === 6) return true;
+    if (month === 1) return wd === 1 && day >= 15 && day <= 21;
+    return month === 4 && (day === 16 || (day === 15 && wd === 5) || (day === 17 && wd === 1));
+  };
+  while (off()) d.setUTCDate(d.getUTCDate() + 1);
+  return d.toISOString().slice(0, 10);
+};
+SCHEMA.quarterDueDates = year => {
+  year = Number(year);
+  return [
+    { q: "Q1", year, period: `Jan 1 – Mar 31, ${year}`, due: SCHEMA.taxDueDate(year, 4) },
+    { q: "Q2", year, period: `Apr 1 – May 31, ${year}`, due: SCHEMA.taxDueDate(year, 6) },
+    { q: "Q3", year, period: `Jun 1 – Aug 31, ${year}`, due: SCHEMA.taxDueDate(year, 9) },
+    { q: "Q4", year, period: `Sep 1 – Dec 31, ${year}`, due: SCHEMA.taxDueDate(year + 1, 1) },
+  ];
+};
 
 /* =========================================================
    Field definitions per entity — drive FormBuilder.
@@ -221,7 +253,7 @@ SCHEMA.fields = {};
 /* ---------- Work Order ---------- */
 SCHEMA.fields.workOrder = [
   F("_s1", "Assignment", "section"),
-  F("woNumber", "Work Order #", "text", { required: true, placeholder: "WO-2026-014" }),
+  F("woNumber", "Work Order #", "text", { required: true, placeholder: "e.g. P#21688" }),
   F("projectNumber", "Project #", "text"),
   F("dateAssigned", "Date Assigned", "date", { default: () => U.todayISO() }),
   F("status", "Status", "select", { options: SCHEMA.workOrderStatuses.map(s => s.value), default: "New", required: true }),
@@ -294,7 +326,15 @@ SCHEMA.fields.workOrder = [
   F("reportDueDate", "Report Due Date", "date"),
   F("reportSubmittedDate", "Report Submitted", "date"),
   F("invoiceDate", "Invoice Date", "date"),
-  F("paymentDate", "Payment Date", "date"),
+  F("paymentDate", "Payment Date", "date", { hint: "The day the money reached you. It counts as income in that day's year." }),
+
+  F("_s5b", "Loss — work done that wasn't paid", "section", { showIf: r => r.status === "Loss" }),
+  F("lossDate", "Date Written Off", "date", { showIf: r => r.status === "Loss",
+    hint: r => `Listed with ${U.yearOf(r.lossDate) || new Date().getFullYear()}'s losses. No year's income changes: the fee was never received.` }),
+  F("lossAmount", "Amount Lost", "money", { showIf: r => r.status === "Loss",
+    hint: "The fee and reimbursables you won't receive. Leave it blank to use what the job had coming." }),
+  F("lossReason", "Reason", "select", { options: SCHEMA.lossReasons, showIf: r => r.status === "Loss" }),
+  F("lossNotes", "What Happened", "textarea", { span2: true, showIf: r => r.status === "Loss" }),
 
   F("_s6", "Fees & Reimbursables", "section"),
   F("feeType", "Fee Type", "select", { options: SCHEMA.feeTypes, default: "Flat Fee" }),
@@ -347,7 +387,7 @@ SCHEMA.fields.client = [
   F("remittanceInstructions", "Default Invoice / Remittance Instructions", "textarea", { span2: true }),
 
   F("_s3", "1099 / Tax", "section"),
-  F("expects1099", "1099 expected from this client", "checkbox", { hint: "Clients paying you at or above the 1099-NEC threshold for the year ($600 through 2025, $2,000 for 2026)" }),
+  F("expects1099", "1099 expected from this client", "checkbox", { hint: "Clients paying you at or above the 1099-NEC threshold for the year ($600 through 2025, $2,000 for 2026, $2,100 for 2027)" }),
   F("w9Provided", "W-9 provided to this client", "checkbox"),
 
   F("_s4", "Notes", "section"),
@@ -399,7 +439,9 @@ SCHEMA.fields.invoice = [
   F("amountPaid", "Amount Paid (invoiced amount)", "money"),
   F("bonusAmount", "Bonus / Incentive Received", "money", { span2: false,
     hint: "Extra $ the client added on top of the invoice (not billed). Tracked as income against the work order; never shown on the printed invoice." }),
-  F("paymentDate", "Payment Date", "date"),
+  F("paymentDate", "Payment Date", "date", {
+    hint: r => r.paymentDate ? Invoices.yearNote(r.paymentDate, r.invoiceDate).text
+      : "The day the money reached you. It counts as income in that year, whenever the invoice went out." }),
   F("paymentMethod", "Payment Method", "select", { options: SCHEMA.paymentMethods, allowEmpty: true }),
 
   F("_s4", "Notes", "section"),
@@ -410,7 +452,8 @@ SCHEMA.fields.invoice = [
 /* ---------- Income ---------- */
 SCHEMA.fields.income = [
   F("_s1", "Income", "section"),
-  F("date", "Date Received", "date", { default: () => U.todayISO(), required: true }),
+  F("date", "Date Received", "date", { default: () => U.todayISO(), required: true,
+    hint: r => Invoices.yearNote(r.date, (Store.get("invoice", r.invoiceId) || {}).invoiceDate).text }),
   F("clientId", "Client / Source", "client"),
   F("sourceOther", "Other Source (if not a client)", "text", { showIf: r => !r.clientId }),
   F("amount", "Amount", "money", { required: true }),
@@ -625,7 +668,7 @@ SCHEMA.fields.contractor = [
   F("w9Received", "W-9 received", "checkbox"),
 
   F("_s2", "1099 Review", "section"),
-  F("may1099", "Possible 1099-NEC filing required", "checkbox", { hint: "Paid at or above the year's threshold for services ($600 through 2025, $2,000 for 2026) — CPA review" }),
+  F("may1099", "Possible 1099-NEC filing required", "checkbox", { hint: "Paid at or above the year's threshold for services ($600 through 2025, $2,000 for 2026, $2,100 for 2027) — CPA review" }),
   F("cpaReview", "Flag for CPA review", "checkbox"),
 
   F("_s3", "Notes", "section"),

@@ -8,22 +8,45 @@ window.Views = window.Views || {};
 
 const Reports = (() => {
 
+  /** What was on the books by the end of a year: something bought later isn't that year's paperwork.
+      (Older things still in service are, and so is one with no purchase date.) */
+  const assetsBy = year => Store.all("asset").filter(a => !(U.yearOf(a.purchaseDate) > Number(year)));
+
+  /** Jobs named in a sentence: "P#1, P#2, P#3 and 4 more". */
+  const jobNames = jobs => jobs.slice(0, 3).map(w => w.woNumber || w.projectNumber || "a job with no number").join(", ") + (jobs.length > 3 ? ` and ${jobs.length - 3} more` : "");
+
+  /** Job costs billed to a client. What the client pays back is in gross income (it comes in with the
+      invoice, so in the year that is paid) and the cost isn't in the deductions, so the totals tax
+      money that only passed through unless the CPA is told. */
+  function reimbursedNote(year) {
+    const n = U.sum(Store.yearData(year).expenses.filter(e => e.reimbursable && e.reimbursed), e => e.amount);
+    return n > 0.005 ? `<p style="font-size:12.5px;margin-top:8px"><strong>${U.money(n)} of ${year}'s job costs that clients repay is not deducted here.</strong> What a client pays back comes in with the invoice it was billed on, so it is part of gross income in the year that invoice is paid, which may not be ${year}. Your CPA decides how it goes on the return: the cost deducted, or the reimbursement left out of income, never both.</p>` : "";
+  }
+
   /* ---------- year-end checklist (shared with Taxes & Dashboard) ---------- */
   function checklistItems(year) {
     const d = Store.yearData(year);
     const S = Store.state;
     const manual = S.yearChecklists[String(year)] || {};
     const recon = Alerts.reconcile1099(year);
+    const unpaid = S.invoices.filter(i => Invoices.isOutstanding(i) && U.yearOf(i.invoiceDate) <= Number(year));
+    const noTrip = WO.missingTrips(year), assets = assetsBy(year);
+    const quarters = SCHEMA.quarterDueDates(year).filter(Alerts.quarterPaid).length;
     const auto = [
       { key: "expCat", label: "All expenses categorized", done: d.expenses.every(e => !!e.category), auto: true },
       { key: "receipts", label: "All receipts attached or referenced", done: d.expenses.every(e => e.receiptStatus && e.receiptStatus !== "Missing"), auto: true },
       { key: "purpose", label: "All expenses have a business purpose", done: d.expenses.every(e => String(e.businessPurpose || "").trim()), auto: true },
-      { key: "mileage", label: "Mileage log complete (destination + purpose on every trip)", done: d.mileage.every(m => String(m.destination || "").trim() && String(m.businessPurpose || "").trim()), auto: true },
+      { key: "mileage", label: "Mileage log complete (destination + purpose on every trip)", done: !noTrip.length && d.mileage.every(m => String(m.destination || "").trim() && String(m.businessPurpose || "").trim()),
+        sub: noTrip.length ? `${noTrip.length} job${noTrip.length > 1 ? "s" : ""} with a trip in ${year} ${noTrip.length > 1 ? "have" : "has"} no mileage logged: ${jobNames(noTrip)}` : "", auto: true },
       { key: "recon99", label: "All 1099 income reconciled", done: recon.length > 0 && recon.every(r => !r.expected || (r.received && Math.abs(r.difference) <= 0.5)), sub: "Use the 1099 tool in Income", auto: true },
-      { key: "invReviewed", label: "No invoices left unpaid/unreconciled", done: !S.invoices.some(i => ["Sent", "Partial", "Overdue"].includes(i.status) && Store.invoiceBalance(i) > 0.005), auto: true },
-      { key: "assets", label: "Assets reviewed for depreciation / Sec. 179", done: S.assets.length === 0 || S.assets.every(a => !a.askCpaDepreciation || !["Not Reviewed", "Sent to CPA"].includes(a.depreciationStatus || "Not Reviewed")), auto: true },
+      // (an invoice still unpaid doesn't hold the year open: it counts in the year it's paid)
+      { key: "invReviewed", label: `Every payment received in ${year} is in your income`,
+        done: !S.invoices.some(i => Invoices.notInIncome(i, year) || Invoices.yearMismatch(i)) && !d.income.some(Invoices.notMarkedPaid) && !S.workOrders.some(w => WO.paidNoIncome(w, year)),
+        sub: unpaid.length ? `${unpaid.length} invoice${unpaid.length > 1 ? "s" : ""} (${U.money(U.sum(unpaid, Store.invoiceBalance))}) still unpaid — ${unpaid.length > 1 ? "they count" : "it counts"} in the year the money comes in` : "", auto: true },
+      { key: "assets", label: "Assets reviewed for depreciation / Sec. 179", done: assets.every(a => !a.askCpaDepreciation || !["Not Reviewed", "Sent to CPA"].includes(a.depreciationStatus || "Not Reviewed")), auto: true },
       { key: "cpaFlags", label: "CPA review flags resolved or documented", done: ![...d.expenses, ...d.income].some(r => r.cpaReview), auto: true },
-      { key: "qtrPaid", label: "Quarterly tax payments entered", done: d.taxPayments.length > 0, auto: true },
+      { key: "qtrPaid", label: "Quarterly tax payments entered", done: d.taxPayments.some(Alerts.isFederal),
+        sub: quarters && quarters < 4 ? `Federal payments are logged for ${quarters} of the 4 quarters` : "", auto: true },
     ];
     const manualItems = [
       { key: "allIncome", label: "All income entered (checked against bank deposits)" },
@@ -52,11 +75,12 @@ const Reports = (() => {
   }
 
   const H = (t) => `<h2 style="font-size:16px;margin:18px 0 8px;border-bottom:2px solid var(--border);padding-bottom:4px">${U.escapeHtml(t)}</h2>`;
+  /** year null: the report covers everything on the books as it stands today, not one tax year. */
   const head = (title, year) => `
     <div style="margin-bottom:6px">
       <div style="font-size:19px;font-weight:800">${U.escapeHtml(Store.state.settings.businessName)}</div>
       <div style="font-size:14px;font-weight:700;color:var(--accent-strong)">${U.escapeHtml(title)}</div>
-      <div style="font-size:12px;color:var(--text-3)">Tax year ${year} · Exported ${U.fmtDateTime(U.nowISO())} · ${U.escapeHtml(Store.state.settings.entityType)}</div>
+      <div style="font-size:12px;color:var(--text-3)">${year == null ? `All years, as of ${U.fmtDateTime(U.nowISO())}` : `Tax year ${year} · Exported ${U.fmtDateTime(U.nowISO())}`} · ${U.escapeHtml(Store.state.settings.entityType)}</div>
     </div>`;
   function tbl(cols, rows, opts = {}) {
     return `<div class="table-wrap"><table class="data-table" style="font-size:12.5px">
@@ -90,7 +114,7 @@ const Reports = (() => {
 
   function incomeByClient(year) {
     const d = Store.yearData(year);
-    const rows = Object.entries(U.groupBy(d.income, r => r.clientId ? Store.clientName(r.clientId) : (r.sourceOther || "Other")))
+    const rows = Object.entries(U.groupBy(d.income, r => Store.clientName(Store.incomeClientId(r)) || r.sourceOther || "Other"))
       .map(([name, rs]) => ({ name, count: rs.length, total: U.sum(rs, r => r.amount), t99: U.sum(rs.filter(r => r.is1099), r => r.amount) }));
     show(`Income by Client — ${year}`, head("Income by Client", year) +
       tbl([
@@ -104,7 +128,7 @@ const Reports = (() => {
 
   function incomeByService(year) {
     const d = Store.yearData(year);
-    const rows = Object.entries(U.groupBy(d.income, r => r.serviceType || r.category || "Unspecified"))
+    const rows = Object.entries(U.groupBy(d.income, r => Store.incomeServiceType(r) || r.category || "Unspecified"))
       .map(([name, rs]) => ({ name, count: rs.length, total: U.sum(rs, r => r.amount) }));
     show(`Income by Service Type — ${year}`, head("Income by Service Type", year) +
       tbl([{ label: "Service type", value: r => r.name }, { label: "Entries", value: r => r.count, num: true }, { label: "Total", value: r => U.money(r.total), num: true }],
@@ -121,7 +145,7 @@ const Reports = (() => {
       const w = Store.incomeWorkOrder(r);
       return {
         date: U.fmtDate(r.date), dateISO: r.date || "",
-        client: Store.clientName(r.clientId) || r.sourceOther || "—",
+        client: Store.clientName(Store.incomeClientId(r)) || r.sourceOther || "—",
         wo: w ? (w.woNumber || w.projectNumber || "") : "",
         amount: Number(r.amount) || 0,
         split: SCHEMA.describeSplit(src),
@@ -187,7 +211,7 @@ const Reports = (() => {
         { label: "Entries", value: r => r.count, num: true },
         { label: "Gross spent", value: r => U.money(r.gross), num: true },
         { label: "Est. deductible", value: r => U.money(r.deductible), num: true },
-      ], rows, { totalRow: ["TOTAL (+ mileage below)", U.sum(rows, r => r.count), U.money(U.sum(rows, r => r.gross)), U.money(U.sum(rows, r => r.deductible))] }) +
+      ], rows, { totalRow: ["TOTAL (+ mileage below)", U.sum(rows, r => r.count), U.money(U.sum(rows, r => r.gross)), U.money(U.sum(rows, r => r.deductible))] }) + reimbursedNote(year) +
       `<p style="font-size:12.5px;margin-top:8px"><strong>Standard mileage (Car & Truck, Line 9):</strong> ${U.num(t.mileageMiles, 0)} business miles at ${t.mileageRateText} ≈ ${U.money(t.mileageDeduction)}</p>`,
       { name: `schedule-c-summary-${year}.csv`, content: U.toCSV(rows, [{ key: "line", label: "Organizer Line" }, { key: "count", label: "Entries" }, { key: "gross", label: "Gross" }, { key: "deductible", label: "Est. Deductible" }]) });
   }
@@ -231,7 +255,7 @@ const Reports = (() => {
 
   function workOrderStatus() {
     const rows = U.sortBy(Store.all("workOrder"), w => w.dateAssigned || "", -1);
-    show("Work Order Status Report", head("Work Order Status Report", App.viewYear()) +
+    show("Work Order Status Report", head("Work Order Status Report", null) +
       tbl([
         { label: "WO #", value: w => w.woNumber || "" },
         { label: "Client", value: w => Store.clientName(w.clientId) },
@@ -247,11 +271,10 @@ const Reports = (() => {
   function invoiceReport(kind) {
     const S = Store.state;
     let rows, title;
-    if (kind === "outstanding") { rows = S.invoices.filter(i => ["Sent", "Partial", "Overdue"].includes(i.status) && Store.invoiceBalance(i) > 0.005); title = "Outstanding Invoices"; }
-    else if (kind === "paid") { rows = S.invoices.filter(i => i.status === "Paid"); title = "Paid Invoices"; }
+    if (kind === "outstanding") { rows = S.invoices.filter(Invoices.isOutstanding); title = "Outstanding Invoices"; }
     else { rows = S.invoices; title = "Invoice Aging Report"; }
     rows = U.sortBy(rows, i => i.invoiceDate || "", 1);
-    show(title, head(title, App.viewYear()) +
+    show(title, head(title, null) +
       tbl([
         { label: "Invoice", value: i => i.invoiceNumber },
         { label: "Client", value: i => Store.clientName(i.clientId) },
@@ -260,27 +283,109 @@ const Reports = (() => {
         { label: "Status", value: i => Store.invoiceIsOverdue(i) ? "Overdue" : i.status },
         { label: "Days late", value: i => Store.invoiceIsOverdue(i) ? -U.daysFromToday(i.dueDate) : "", num: true },
         { label: "Total", value: i => U.money(Store.invoiceTotal(i)), num: true },
-        { label: "Balance", value: i => U.money(Store.invoiceBalance(i)), num: true },
-      ], rows, { totalRow: ["TOTAL", "", "", "", "", "", U.money(U.sum(rows, Store.invoiceTotal)), U.money(U.sum(rows, Store.invoiceBalance))] }));
+        { label: "Owed", value: i => (i.status === "Draft" ? "not sent" : U.money(Invoices.owed(i))), num: true },
+      ], rows, { totalRow: ["TOTAL", "", "", "", "", "", U.money(U.sum(rows, Store.invoiceTotal)), U.money(U.sum(rows, Invoices.owed))] }));
+  }
+
+  /** Invoice money received in a year, by the day each payment arrived — whenever it was billed. */
+  function paymentsReport(year) {
+    const rows = U.sortBy(Store.all("invoice").flatMap(inv => Store.invoiceReceipts(inv)
+      .filter(r => U.yearOf(r.date) === Number(year) && Store.received(r)).map(r => ({ ...r, inv }))), r => r.date, 1);
+    const inIncome = r => (r.entry ? "Yes" : r.elsewhere ? "Yes, in another entry" : "NO — log it");
+    // (received, but nobody has said when: it can't be listed under a year)
+    const undated = Store.all("invoice").filter(i => Invoices.notInIncome(i, year) && Store.invoiceReceipts(i).some(r => r.missing && !r.date));
+    show(`Invoice Payments Received — ${year}`, head("Invoice Payments Received", year) +
+      `<p style="font-size:12px;color:var(--text-2)">Every invoice payment that arrived in ${year}, by the day it was received. An invoice billed in ${year} but paid later is listed with the year it was paid.${undated.length ? ` <strong>Not listed, because it has no payment date yet:</strong> money on ${U.escapeHtml(undated.map(i => i.invoiceNumber).join(", "))}.` : ""}</p>` +
+      tbl([
+        { label: "Received", value: r => U.fmtDate(r.date) },
+        { label: "Invoice", value: r => r.inv.invoiceNumber + (r.bonus ? " (bonus)" : "") },
+        { label: "WO #", value: r => Store.woLabel(r.inv.workOrderId) || "—" },
+        { label: "Client", value: r => Store.clientName(r.inv.clientId) },
+        { label: "Billed", value: r => U.fmtDate(r.inv.invoiceDate) },
+        { label: "In income?", value: inIncome },
+        { label: "Amount", value: r => U.money(r.amount), num: true },
+      ], rows, { totalRow: ["TOTAL", "", "", "", "", "", U.money(U.sum(rows, r => r.amount))] }),
+      { name: `invoice-payments-${year}.csv`, content: U.toCSV(rows, [
+        { key: "date", label: "Received" }, { label: "Invoice", value: r => r.inv.invoiceNumber },
+        { label: "Work Order", value: r => Store.woLabel(r.inv.workOrderId) }, { label: "Client", value: r => Store.clientName(r.inv.clientId) },
+        { label: "Billed", value: r => r.inv.invoiceDate || "" }, { label: "Bonus", value: r => (r.bonus ? "Yes" : "No") },
+        { label: "In Income", value: r => (r.entry ? "Yes" : r.elsewhere ? "Yes, in another entry" : "No") }, { key: "amount", label: "Amount" }]) });
+  }
+
+  /** Where the year billed and the year paid differ: the usual reason a 1099 and the books don't match. */
+  function timing(year) {
+    year = Number(year);
+    const out = { earlier: 0, later: 0, unpaid: 0, unpaidCount: 0 };
+    for (const inv of Store.all("invoice")) {
+      const billed = U.yearOf(inv.invoiceDate);
+      if (!billed || billed > year) continue;
+      for (const r of Store.invoiceReceipts(inv)) {
+        const got = U.yearOf(r.date);
+        if (got === year && billed < year && !r.missing && Store.received(r)) out.earlier += r.amount;
+        if (got > year && billed === year) out.later += r.amount;
+      }
+      if (Invoices.isOutstanding(inv)) { out.unpaid += Store.invoiceBalance(inv); out.unpaidCount++; }
+    }
+    return out;
+  }
+
+  /** Jobs marked as a loss in a year: what never came in, and what each job cost. */
+  function lossRows(year) {
+    return U.sortBy(Store.lossSummary(year).jobs, w => w.lossDate || w.dateAssigned || "", 1).map(w => {
+      const L = WO.linked(w);
+      return {
+        w, lost: Number(w.lossAmount) || 0, received: U.round2(U.sum(L.income.filter(Store.received), i => i.amount)), costs: WO.jobFinancials(w).costs,
+        repay: U.round2(U.sum(L.expenses.filter(e => e.reimbursable && !e.reimbursed), e => e.amount)),   // the client had agreed to cover these
+      };
+    });
+  }
+  function lossTable(rows) {
+    return tbl([
+      { label: "Marked", value: r => U.fmtDate(r.w.lossDate || r.w.dateAssigned) },
+      { label: "WO #", value: r => r.w.woNumber || r.w.projectNumber || "" },
+      { label: "Client", value: r => Store.clientName(r.w.clientId) },
+      { label: "Claim #", value: r => r.w.claimNumber || "" },
+      { label: "Why", value: r => r.w.lossReason || "—" },
+      { label: "Received", value: r => (r.received ? U.money(r.received) : "—"), num: true },
+      { label: "Job costs", value: r => U.money(r.costs), num: true },
+      { label: "Not received", value: r => U.money(r.lost), num: true },
+    ], rows, { totalRow: ["TOTAL", "", "", "", "", U.money(U.sum(rows, r => r.received)), U.money(U.sum(rows, r => r.costs)), U.money(U.sum(rows, r => r.lost))] });
+  }
+  function lossNote(rows) {
+    const repay = U.sum(rows, r => r.repay);
+    return `<p style="font-size:12.5px;color:var(--text-2)">Work that was done but couldn't be billed or collected. On the cash basis the fee was never income, so it is in no year's income and nothing is deducted for it. What each job cost is already in the expense and mileage totals.` +
+      (repay > 0.005 ? ` <strong>${U.money(repay)}</strong> of those costs is money a client had agreed to repay: your CPA decides whether it counts in the year you paid it or the year it became clear it wouldn't be repaid.` : "") + `</p>`;
+  }
+  function lossReport(year) {
+    const rows = lossRows(year);
+    show(`Work Not Paid (Losses) — ${year}`, head("Work Not Paid (Losses)", year) + lossNote(rows) +
+      (rows.length ? lossTable(rows) : `<p style="font-size:12.5px">No jobs marked as a loss in ${year}.</p>`),
+      rows.length ? { name: `losses-${year}.csv`, content: U.toCSV(rows, [
+        { label: "Marked", value: r => r.w.lossDate || "" }, { label: "Work Order", value: r => r.w.woNumber || "" },
+        { label: "Project", value: r => r.w.projectNumber || "" }, { label: "Client", value: r => Store.clientName(r.w.clientId) },
+        { label: "Claim", value: r => r.w.claimNumber || "" }, { label: "Reason", value: r => r.w.lossReason || "" },
+        { label: "What Happened", value: r => r.w.lossNotes || "" }, { key: "received", label: "Received" },
+        { key: "costs", label: "Job Costs" }, { key: "repay", label: "Costs Client Agreed To Repay" }, { key: "lost", label: "Not Received" }]) } : null);
   }
 
   function reimbursablesReport(year) {
     const d = Store.yearData(year);
     const exp = d.expenses.filter(e => e.reimbursable);
     const mi = d.mileage.filter(m => m.reimbursable);
+    const billed = r => (r.reimbursed ? "Yes" : Store.awaitsBilling(r) ? "NO — bill it" : "No — job was a loss");
     show(`Reimbursable Expenses — ${year}`, head("Reimbursable Expenses & Mileage", year) +
       H("Expenses") +
       tbl([
         { label: "Date", value: r => U.fmtDate(r.date) }, { label: "Vendor", value: r => r.vendor || "" },
         { label: "WO", value: r => Store.woLabel(r.workOrderId) },
-        { label: "Reimbursed?", value: r => r.reimbursed ? "Yes" : "NO — bill it" },
+        { label: "Reimbursed?", value: billed },
         { label: "Amount", value: r => U.money(r.amount), num: true },
       ], exp) +
       H("Mileage") +
       tbl([
         { label: "Date", value: r => U.fmtDate(r.date) }, { label: "Destination", value: r => U.truncate(r.destination || "", 30) },
         { label: "WO", value: r => Store.woLabel(r.workOrderId) },
-        { label: "Reimbursed?", value: r => r.reimbursed ? "Yes" : "NO — bill it" },
+        { label: "Reimbursed?", value: billed },
         { label: "Est. value", value: r => U.money(Store.tripDeduction(r) + (Number(r.parking) || 0) + (Number(r.tolls) || 0)), num: true },
       ], mi));
   }
@@ -301,7 +406,7 @@ const Reports = (() => {
 
   function assetReport() {
     const rows = U.sortBy(Store.all("asset"), a => a.purchaseDate || "", -1);
-    show("Asset & Equipment Report", head("Asset / Equipment Report", App.viewYear()) +
+    show("Asset & Equipment Report", head("Asset / Equipment Report", null) +
       tbl([
         { label: "Item", value: a => a.name }, { label: "Purchased", value: a => U.fmtDate(a.purchaseDate) },
         { label: "Vendor", value: a => a.vendor || "" }, { label: "Category", value: a => a.category || "" },
@@ -413,6 +518,7 @@ const Reports = (() => {
     const cpa = Alerts.cpaScore(year);
     const recon = Alerts.reconcile1099(year);
     const stateSum = Store.stateIncomeSummary(year);
+    const when = timing(year), losses = lossRows(year), assets = assetsBy(year), noTrip = WO.missingTrips(year);
     const byLine = {};
     for (const e of d.expenses) {
       const line = SCHEMA.scheduleCFor(e.category);
@@ -422,7 +528,7 @@ const Reports = (() => {
     const flagged = [
       ...d.expenses.filter(e => e.cpaReview).map(e => `Expense: ${U.fmtDate(e.date)} ${e.vendor} ${U.money(e.amount)} — ${e.cpaNotes || e.notes || e.auditNotes || "flagged"}`),
       ...d.income.filter(i => i.cpaReview).map(i => `Income: ${U.fmtDate(i.date)} ${U.money(i.amount)} — ${i.notes || "flagged"}`),
-      ...S.assets.filter(a => a.askCpaDepreciation && ["Not Reviewed", "Sent to CPA"].includes(a.depreciationStatus || "Not Reviewed")).map(a => `Asset: ${a.name} ${U.money(a.cost)} — depreciation/Sec. 179 review`),
+      ...assets.filter(a => a.askCpaDepreciation && ["Not Reviewed", "Sent to CPA"].includes(a.depreciationStatus || "Not Reviewed")).map(a => `Asset: ${a.name} ${U.money(a.cost)} — depreciation/Sec. 179 review`),
       ...S.contractors.filter(c => Contractors.paidYtd(c, year) >= SCHEMA.nec1099Threshold(year)).map(c => `Contractor: ${c.name} paid ${U.money(Contractors.paidYtd(c, year))} — 1099-NEC review${c.w9Received ? "" : " (W-9 MISSING)"}`),
       ...(S.homeOffice.usedRegularlyExclusively && S.homeOffice.cpaReview ? ["Home office — confirm method and deductibility"] : []),
     ];
@@ -446,7 +552,13 @@ const Reports = (() => {
         ["1099 income", U.money(U.sum(d.income.filter(i => i.is1099), i => i.amount))],
         ["Other income", U.money(U.sum(d.income.filter(i => !i.is1099), i => i.amount))],
         ["Income entries", String(d.income.length)],
+        ["Basis", `Cash: counted in ${year} because it was received in ${year}`],
+        when.earlier > 0.005 ? ["Billed before " + year + ", received in " + year, `${U.money(when.earlier)} (included)`] : null,
+        Store.invoiceMoneyIn(year).unlogged > 0.005 ? [`Received in ${year}, but not in this income`, `<strong style="color:var(--red)">${U.money(Store.invoiceMoneyIn(year).unlogged)}</strong> (no income entry records it yet)`] : null,
+        when.later > 0.005 ? [`Billed in ${year}, received later`, `${U.money(when.later)} (not included)`] : null,
+        when.unpaidCount ? ["Billed, still unpaid at export", `${U.money(when.unpaid)} on ${when.unpaidCount} invoice${when.unpaidCount > 1 ? "s" : ""} (not included)`] : null,
       ]) +
+      (losses.length ? `<h3 style="font-size:13.5px;margin:14px 0 4px">Work not paid (losses)</h3>` + lossNote(losses) + lossTable(losses) : "") +
       H("3. Income sourced by state") +
       `<p style="font-size:12.5px;color:var(--text-2);margin:0 0 6px">Work is performed in more than one state: inspections on site, and research, analysis, and report write-up at the ${U.escapeHtml(S.settings.officeState || "office")} office. Default split ${S.settings.defaultFieldWorkPct ?? 50}% field / ${100 - (S.settings.defaultFieldWorkPct ?? 50)}% office, overridable per job. <strong>Owner's record of where work was performed — state filing requirements, nexus, apportionment, and credits are the CPA's determination.</strong></p>` +
       tbl([
@@ -468,15 +580,16 @@ const Reports = (() => {
         { label: "Organizer line", value: r => r.line }, { label: "Entries", value: r => r.count, num: true },
         { label: "Gross", value: r => U.money(r.gross), num: true }, { label: "Est. deductible", value: r => U.money(r.deductible), num: true },
       ], U.sortBy(Object.values(byLine), r => r.deductible, -1),
-        { totalRow: ["TOTAL", "", U.money(U.sum(Object.values(byLine), r => r.gross)), U.money(t.deductibleExpenses)] }) +
+        { totalRow: ["TOTAL", "", U.money(U.sum(Object.values(byLine), r => r.gross)), U.money(t.deductibleExpenses)] }) + reimbursedNote(year) +
       H("6. Mileage") +
       `<p style="font-size:12.5px">${U.num(t.mileageMiles, 0)} business miles at ${t.mileageRateText} ≈ <strong>${U.money(t.mileageDeduction)}</strong> (standard-rate estimate). Full log available as a separate report. ${Alerts.mileageScore(year).score}% of trips fully substantiated.</p>` +
+      (noTrip.length ? `<p style="font-size:12.5px;color:var(--amber);margin-top:4px"><strong>Not in these miles:</strong> ${noTrip.length} job${noTrip.length > 1 ? "s" : ""} with a trip in ${year} and no mileage logged (${U.escapeHtml(jobNames(noTrip))}).</p>` : "") +
       H("7. Assets purchased / in service") +
       tbl([
         { label: "Item", value: a => a.name }, { label: "Purchased", value: a => U.fmtDate(a.purchaseDate) },
         { label: "Cost", value: a => U.money(a.cost), num: true }, { label: "Biz %", value: a => (a.businessUsePct ?? 100) + "%", num: true },
         { label: "Depreciation status", value: a => a.depreciationStatus || "Not Reviewed" },
-      ], S.assets) +
+      ], assets) +
       H("8. Home office") +
       `<p style="font-size:12.5px">${ho.usedRegularlyExclusively ? `Claimed regular & exclusive use. Office ${ho.officeSqFt} sq ft of ${ho.homeSqFt} sq ft home (${ho.officeSqFt && ho.homeSqFt ? U.pct(ho.officeSqFt / ho.homeSqFt * 100, 1) : "—"}). Simplified est. ${U.money(Math.min(ho.officeSqFt || 0, 300) * 5)}. Monthly actuals recorded: utilities ${U.money(ho.utilities)}, internet ${U.money(ho.internet)}, insurance ${U.money(ho.insurance)}, repairs ${U.money(ho.repairs)}. Notes: ${U.escapeHtml(ho.cpaNotes || "—")}` : "Not claimed / not configured."}</p>` +
       (bills8.count ? `<p style="font-size:12.5px">Utility bills logged for the house${ho.address ? ` (${U.escapeHtml(ho.address)})` : ""}: <strong>${U.money(bills8.total)}</strong> in ${bills8.count} bills — ${bills8.byService.map(r => `${U.escapeHtml(r.key)} ${U.money(r.total)}`).join(" · ")}${bills8.officeShare != null ? `; office share at ${U.pct(bills8.pct, 1)} ≈ <strong>${U.money(bills8.officeShare)}</strong> (estimate)` : ""}. Not in the expense totals above. Bill-by-bill detail: Home office summary.</p>` : "") +
@@ -527,13 +640,13 @@ const Reports = (() => {
       H("Possible duplicates") +
       (dupes.length ? dupes.map(x => `<p style="font-size:12.5px;margin:3px 0;color:var(--amber)">• ${U.escapeHtml(x.label)}</p>`).join("") : `<p style="font-size:12.5px">No duplicates detected. ✓</p>`) +
       H("Record-keeping practices") +
-      `<p style="font-size:12.5px">All records carry created/modified timestamps and a field-level edit history (audit trail). Mileage logged contemporaneously with date, destination, purpose, and miles. Receipts attached or referenced with storage location. Reimbursed expenses are excluded from deductible totals to prevent double-counting. Business-use percentages applied to mixed-use expenses.</p>`);
+      `<p style="font-size:12.5px">All records carry created/modified timestamps and a field-level edit history (audit trail). Each trip is logged with its date, destination, purpose, and miles; one the app added itself, when a job was paid, says so in its notes. Receipts attached or referenced with storage location. Expenses that clients repay are left out of the deductible totals, and business mileage is deducted at the standard rate; what clients pay back is in gross income in the year it is received. Business-use percentages applied to mixed-use expenses.</p>` + reimbursedNote(year));
   }
 
   return {
-    checklistItems, show,
+    checklistItems, show, jobNames,
     plByMonth, incomeByClient, incomeByService, incomeByState, scheduleCSummary, expenseDetail, mileageReport,
-    workOrderStatus, invoiceReport, reimbursablesReport, missingDocs, assetReport, contractorReport,
+    workOrderStatus, invoiceReport, paymentsReport, lossReport, reimbursablesReport, missingDocs, assetReport, contractorReport,
     taxPaymentReport, recon1099Report, homeOfficeReport, cpaPacket, auditPacket,
   };
 })();
@@ -550,13 +663,15 @@ Views.reports = {
         { icon: "📍", label: "Income by state", sub: "Which state's return each dollar belongs on", fn: () => Reports.incomeByState(year) },
         { icon: "🧾", label: "Invoice aging", sub: "All invoices with days late", fn: () => Reports.invoiceReport("aging") },
         { icon: "🔴", label: "Outstanding invoices", sub: "Open balances", fn: () => Reports.invoiceReport("outstanding") },
-        { icon: "✅", label: "Paid invoices", sub: "", fn: () => Reports.invoiceReport("paid") },
+        { icon: "✅", label: "Invoice payments received", sub: `By the day each was paid in ${year}`, fn: () => Reports.paymentsReport(year) },
+        { icon: "📉", label: "Work not paid (losses)", sub: "Jobs done that couldn't be billed or collected", fn: () => Reports.lossReport(year) },
+        { icon: "🗺️", label: "Income map", sub: "Where the jobs you were paid for are", fn: () => App.go("map") },
         { icon: "↩️", label: "Reimbursable expenses", sub: "Billed and unbilled", fn: () => Reports.reimbursablesReport(year) },
       ]},
       { name: "Tax organizer", items: [
         { icon: "📋", label: "Schedule C-style category summary", sub: "The report your CPA wants first", fn: () => Reports.scheduleCSummary(year) },
         { icon: "💳", label: "Expense detail", sub: "Every expense with substantiation status", fn: () => Reports.expenseDetail(year) },
-        { icon: "🚗", label: "Mileage log", sub: "IRS-style contemporaneous log", fn: () => Reports.mileageReport(year) },
+        { icon: "🚗", label: "Mileage log", sub: "Date, destination, purpose and miles for every trip", fn: () => Reports.mileageReport(year) },
         { icon: "🛠️", label: "Asset / equipment report", sub: "For depreciation review", fn: () => Reports.assetReport() },
         { icon: "🏠", label: "Home office summary", sub: "", fn: () => Reports.homeOfficeReport(year) },
         { icon: "👷", label: "Contractor payment review", sub: "1099-NEC candidates", fn: () => Reports.contractorReport(year) },

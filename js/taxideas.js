@@ -19,10 +19,11 @@
 
    The law and the figures here were checked against primary
    sources (the Code, regulations, IRS notices and revenue
-   procedures, Virginia Tax bulletins) in November 2026, for
-   a single-member Virginia PLLC filing Schedule C. Nothing
-   here files anything or changes a record. It is planning
-   support, not tax advice (see SCHEMA.DISCLAIMER).
+   procedures, Virginia Tax bulletins) in November 2026 (the
+   2027 figures in December), for a single-member Virginia
+   PLLC filing Schedule C. Nothing here files anything or
+   changes a record. It is planning support, not tax advice
+   (see SCHEMA.DISCLAIMER).
    ========================================================= */
 "use strict";
 
@@ -31,9 +32,10 @@ const TaxIdeas = (() => {
   /* ---------- the numbers, by tax year ----------
      Dollar limits change every year, and the 2025 budget law (P.L. 119-21) moved several.
      Each year's figures live here and nowhere else; a year that isn't listed borrows the
-     nearest one and the page says so. Sources: Notice 2024-80 and 2025-67 (retirement
-     limits); Rev. Proc. 2024-40 and 2025-32 (inflation adjustments); Rev. Proc. 2025-19
-     (HSA); SSA wage-base announcements. */
+     nearest one and the page says so. Sources: Notice 2024-80, 2025-67 and 2026-66
+     (retirement limits); Rev. Proc. 2024-40, 2025-32 and 2026-35 (inflation adjustments);
+     Rev. Proc. 2025-19 and 2026-24 (HSA); SSA wage-base announcements (2027: 91 FR 67380).
+     The per diem rate runs on the federal fiscal year: 2027's $68 is set through September. */
   const LIMITS = {
     2025: {
       deferral: 23500, catchUp50: 7500, catchUp60: 11250, annualAdditions: 70000,
@@ -52,6 +54,16 @@ const TaxIdeas = (() => {
       stdDeductionSingle: 16100, stdDeductionJoint: 32200, iraLimit: 7500,
       suv179: 32000, deMinimis: 2500,
       qbiSingle: 201750, qbiJoint: 403500,
+      perDiemMIE: 68,
+      homeOfficeRate: 5, homeOfficeMaxSqFt: 300,
+    },
+    2027: {
+      deferral: 25500, catchUp50: 8500, catchUp60: 11750, annualAdditions: 75000,
+      hsaSelf: 4500, hsaFamily: 9000, hsaCatchUp55: 1000,
+      ssWageBase: 192300,
+      stdDeductionSingle: 16600, stdDeductionJoint: 33200, iraLimit: 7500,
+      suv179: 33100, deMinimis: 2500,
+      qbiSingle: 208300, qbiJoint: 416600,
       perDiemMIE: 68,
       homeOfficeRate: 5, homeOfficeMaxSqFt: 300,
     },
@@ -147,8 +159,15 @@ const TaxIdeas = (() => {
     // profit: what the books show so far, and where the year is heading
     const ytdNet = Math.max(t.netProfit, 0);
     const typed = num(yf.expectedNetProfit);
-    const projNet = typed != null && typed > 0 ? typed : (current && elapsed < 0.97 ? U.round2(ytdNet / elapsed) : ytdNet);
-    const projFrom = typed != null && typed > 0 ? "your estimate" : (current && elapsed < 0.97 ? "this year's pace so far" : "the books");
+    // The first weeks of a year are no pace to go by: January's money is mostly December's work
+    // being paid, and a fortnight of it times 24 made $7,800 a $150,000 year. Until a quarter of
+    // the year has passed, last year's profit stands in for the months still to come. (A first
+    // year has none: it goes by its own pace, but never more than four times what has come in.)
+    const lastNet = current && elapsed < 0.25 ? Math.max(Store.taxSummary(year - 1).netProfit, 0) : 0;
+    const pace = lastNet > 0 ? lastNet * (1 - elapsed) + ytdNet : ytdNet / Math.max(elapsed, 0.25);
+    const projNet = typed != null && typed > 0 ? typed : (current && elapsed < 0.97 ? U.round2(pace) : ytdNet);
+    const projFrom = typed != null && typed > 0 ? "your estimate"
+      : current && elapsed < 0.97 ? (lastNet > 0 ? "last year's profit plus this year so far" : "this year's pace so far") : "the books";
 
     // rates: what a dollar of deduction is worth
     const fed = Math.min(Math.max(num(p.fedMarginalPct) ?? 22, 0), 50) / 100;
@@ -183,6 +202,8 @@ const TaxIdeas = (() => {
   /* ---------- deadlines ---------- */
   const dl = (label, date) => ({ label, date: date || "" });
   const yearEndDeadline = c => dl(`By December 31, ${c.year}`, c.yearEnd);
+  /** For what is claimed on the return: once the year is over it is still claimed there, for what happened in it. */
+  const claimDeadline = c => (c.past ? dl(`On the ${c.year} return, for what was paid or done in ${c.year}`, "") : yearEndDeadline(c));
   const returnDeadline = c => dl(`By the ${c.year} return's due date — April 15, ${c.year + 1}, or October 15 on extension`, `${c.year + 1}-04-15`);
 
   /* =========================================================
@@ -214,21 +235,29 @@ const TaxIdeas = (() => {
     if (c.projNet < 5000 || c.p.retirementPlan === "other") return null;
     const r = solo401kRoom(c);
     const put = num(c.yf.retirementContrib) || 0;
-    const room = Math.max(r.total - put, 0);
     const has = c.p.retirementPlan === "solo401k";
+    // Once the year is over, a plan that already existed takes only the employer piece: the
+    // employee deferral had to be elected by December 31. (A brand-new plan still takes both.)
+    const employerOnly = c.past && has;
+    const room = Math.min(Math.max(r.total - put, 0), employerOnly ? r.employer : Infinity);
     return {
       id: "solo401k", icon: "🏦", tier: "standard", group: "Retirement & health",
       title: has ? "Max out your solo 401(k)" : "Open a solo 401(k) — the biggest deduction available to you",
       summary: "A one-person 401(k) lets you contribute twice: once as the “employee” and again as the “employer”. Every pre-tax dollar comes off your federal and Virginia taxable income, and you still own the money. You choose the employer piece after year-end, when the books are final — which makes it the dial for landing taxable income where you want it.",
       why: `On a ${$(c.projNet)} net profit (${c.projFrom}) you can put away up to ${$(r.total)} for ${c.L.limitsYear}: ${$(r.deferral)} as the employee` +
         (r.catchUp ? ` + ${$(r.catchUp)} catch-up` : "") + ` + ${$(r.employer)} as the employer (20% of net profit after half of self-employment tax).` +
-        (put ? ` You've recorded ${$(put)} so far — ${$(room)} of room left.` : ""),
+        (put ? ` You've recorded ${$(put)} so far — ${$(room)} of room left.` : "") +
+        (employerOnly ? ` ${c.year} is over, so what's left is the employer piece: up to ${$(room)}. The employee piece had to be elected by December 31, ${c.year}.` : ""),
       est: room > 0 ? { amount: room, savings: room * c.rate.bizAbove, kind: "saves",
         note: "Income tax only — it is deducted on Schedule 1, not Schedule C, so it doesn't reduce self-employment tax." } : null,
       steps: [
-        has ? "Confirm with the plan provider how much has gone in for this year, then decide the split between employee deferral and employer contribution."
+        employerOnly ? `Confirm with the plan provider how much has gone in for ${c.year}, then have your CPA work out the employer contribution from the final profit.`
+          : has ? "Confirm with the plan provider how much has gone in for this year, then decide the split between employee deferral and employer contribution."
+          : c.past ? `Open the plan and sign the adoption agreement well before April 15, ${c.year + 1}: a brand-new plan for a sole owner with no employees can still be adopted for ${c.year}, and its first-year deferrals have to be in by that date, extension or not.`
             : `Cleanest: open the plan and sign the adoption agreement by December 31, ${c.year}. (A brand-new plan for a sole owner with no employees can still be adopted after year-end, with first-year deferrals in by April 15 — but don't plan on cutting it that close.)`,
-        `Sign a written deferral election — a dollar amount or a percentage — by December 31, ${c.year}.`,
+        employerOnly ? `Only a deferral elected in writing by December 31, ${c.year} counts as the employee piece. Don't write one now for ${c.year}.`
+          : c.past ? "Sign a written deferral election — a dollar amount or a percentage — with the adoption agreement."
+          : `Sign a written deferral election — a dollar amount or a percentage — by December 31, ${c.year}.`,
         "Deposit both pieces from the business account by the return's due date; the employer piece may wait for an extension.",
         "Pre-tax contributions cut this year's income; Roth ones don't (they pay off later). You can mix them.",
         "Once plan assets pass $250,000 at year-end, file Form 5500-EZ each year (due July 31).",
@@ -240,8 +269,10 @@ const TaxIdeas = (() => {
         "The Publication 560 deduction worksheet (or your CPA's) showing net profit, half of SE tax and the 20% computation.",
       ],
       line: "Back-dating an adoption agreement or deferral election is fraud. Electing a deferral after December 31 for a plan that already existed doesn't work — only a new plan's first year gets the April 15 rule. Contributing more than the worksheet allows is nondeductible and draws a 10% excise tax. The plan is for a business with no employees but you and a spouse; staff who meet its age and service rules must be covered. Never deduct it on Schedule C to shave self-employment tax.",
-      authority: ["IRC §401(k), §402(g)(1), §414(v), §415(c), §404(a)(8)", "IRC §401(b)(2) (a new plan for a sole owner with no employees: first-year deferrals until the unextended due date); Treas. Reg. §1.401(k)-1(a)(6)(iii)", "Notice 2025-67 (2026 limits); Notice 2024-80 (2025 limits); IRS Publication 560"],
-      deadline: dl(`Adopt and elect by December 31, ${c.year}; fund by the return's due date`, c.yearEnd),
+      authority: ["IRC §401(k), §402(g)(1), §414(v), §415(c), §404(a)(8)", "IRC §401(b)(2) (a new plan for a sole owner with no employees: first-year deferrals until the unextended due date); Treas. Reg. §1.401(k)-1(a)(6)(iii)", "Notice 2026-66 (2027 limits); Notice 2025-67 (2026); Notice 2024-80 (2025); IRS Publication 560"],
+      deadline: !c.past ? dl(`Adopt and elect by December 31, ${c.year}; fund by the return's due date`, c.yearEnd)
+        : employerOnly ? returnDeadline(c)
+        : dl(`Adopt it and put in the employee piece by April 15, ${c.year + 1} (no extension)`, `${c.year + 1}-04-15`),
       needs: c.p.retirementPlan === "" ? "Tell the tax profile which retirement plan you have, and what you've put in this year." : null,
     };
   });
@@ -265,7 +296,7 @@ const TaxIdeas = (() => {
       ],
       proof: ["Signed Form 5305-SEP (or the provider's adoption agreement) dated by the return's due date including extensions.", "Deposit confirmation for the correct tax year (Form 5498).", "The Publication 560 worksheet showing the 20% computation."],
       line: "Deposits made after the extended due date can't be claimed for the earlier year. A SEP can't be combined with a SIMPLE IRA for the same year, and if you ever have eligible employees they must get the same percentage. A SEP balance also spoils a later “backdoor Roth”.",
-      authority: ["IRC §408(k); IRC §404(h)(1)(C)", "IRS Publication 560; Form 5305-SEP", "Notice 2025-67"],
+      authority: ["IRC §408(k); IRC §404(h)(1)(C)", "IRS Publication 560; Form 5305-SEP", "Notice 2026-66 (2027); Notice 2025-67 (2026)"],
       deadline: returnDeadline(c),
     };
   });
@@ -287,7 +318,7 @@ const TaxIdeas = (() => {
       ],
       proof: ["Signed plan document and the annual actuarial certification.", "Form 5500-EZ filed each year it's required.", "Evidence each contribution was deposited by the funding deadline."],
       line: "Contributions are required, not optional — miss the minimum funding and there's an excise tax. A plan opened and closed within a year or two to grab one deduction invites the IRS to say it was never a real, permanent plan. Only sustained high profit justifies it.",
-      authority: ["IRC §415(b); IRC §404(a)(1), §404(a)(7)", "Notice 2025-67 (2026 limits)", "IRS Publication 560"],
+      authority: ["IRC §415(b); IRC §404(a)(1), §404(a)(7)", "Notice 2026-66 (2027 limits); Notice 2025-67 (2026)", "IRS Publication 560"],
       deadline: dl(`Adopt by December 31, ${c.year}`, c.yearEnd),
       needs: c.age == null ? "Add your age to the tax profile — the deduction depends on it." : null,
     };
@@ -316,7 +347,7 @@ const TaxIdeas = (() => {
       ],
       proof: ["Insurance documents showing eligible coverage for each month you contributed for.", "Form 5498-SA from the HSA provider; Form 8889 with the return.", "Receipts for anything you reimburse from the account."],
       line: "Contributions for months you weren't covered by an eligible plan are excess contributions (6% excise tax a year until removed). Non-medical withdrawals before 65 are taxed plus a 20% penalty. A bronze plan from a small-group exchange doesn't get the 2026 rule.",
-      authority: ["IRC §223, including §223(c)(2)(H) (bronze and catastrophic plans, from 2026)", "Notice 2026-5; Rev. Proc. 2025-19 (2026 limits)", "IRS Publication 969; Form 8889"],
+      authority: ["IRC §223, including §223(c)(2)(H) (bronze and catastrophic plans, from 2026)", "Notice 2026-5; Rev. Proc. 2026-24 (2027 limits); Rev. Proc. 2025-19 (2026)", "IRS Publication 969; Form 8889"],
       deadline: dl(`By April 15, ${c.year + 1} (no extension)`, `${c.year + 1}-04-15`),
       needs: known ? null : "Tell the tax profile what kind of health plan you have.",
     };
@@ -340,7 +371,7 @@ const TaxIdeas = (() => {
       proof: ["Premium statements or bank/card records for each month.", "Form 1095-A if the plan came from the marketplace.", "The policy may be in your own name or the business's."],
       line: "No deduction for any month you — or your spouse, a dependent, or a child under 27 — could have joined an employer-subsidised plan, even if it was turned down. The deduction can't exceed net profit after the SE-tax and retirement-plan deductions. Putting your own premiums on Schedule C to cut SE tax is wrong.",
       authority: ["IRC §162(l)", "Form 7206; Schedule 1 (Form 1040), line 17"],
-      deadline: yearEndDeadline(c),
+      deadline: claimDeadline(c),
       needs: c.p.selfPaidHealth === "" ? "Tell the tax profile whether you pay for your own health coverage, and roughly how much." : null,
     };
   });
@@ -374,7 +405,7 @@ const TaxIdeas = (() => {
     const qbi = Math.max(c.projNet - c.se.half - prem - (num(c.yf.retirementContrib) || 0), 0);
     const ded = qbi * 0.20;
     // advice-type receipts to watch: engineering testimony is engineering, but pure advice is "consulting"
-    const watch = U.sum(c.d.income.filter(i => ["Expert Consulting", "Expert Testimony", "Claim Support"].includes(i.serviceType)), i => i.amount);
+    const watch = U.sum(c.d.income.filter(i => ["Expert Consulting", "Expert Testimony", "Claim Support"].includes(Store.incomeServiceType(i))), i => i.amount);
     const share = c.t.grossIncome > 0 ? watch / c.t.grossIncome : 0;
     return {
       id: "qbi", icon: "✂️", tier: "standard", group: "Rates & structure",
@@ -392,7 +423,7 @@ const TaxIdeas = (() => {
       ],
       proof: ["PE licences and the firm's certificate of authority.", "Work orders and sealed reports showing each job is an engineering service.", "Income by service type (Reports → Income by service).", "Schedule C principal business code 541330."],
       line: "“Consulting” IS a specified service. If receipts from non-engineering advice (claims-handling or litigation-strategy consulting, paid speaking) reach 10% of gross receipts, the WHOLE business is treated as a specified service for that year — a cliff, not a proration. Don't relabel non-engineering income as engineering or rewrite invoice descriptions after the fact. No ruling or case addresses forensic engineers specifically. Returns claiming this deduction also face a stricter penalty test (5% understatement instead of 10%).",
-      authority: ["IRC §199A, as amended by P.L. 119-21 §70105; §199A(d)(2)(A) with §1202(e)(3)(A)", "Treas. Reg. §1.199A-5(b)(2)(vii) (engineering is not consulting) and §1.199A-5(c)(1) (10% rule); Treas. Reg. §1.199A-3(b)(1)(vi)", "Rev. Proc. 2025-32 §4.26 (2026 thresholds); Forms 8995 / 8995-A; IRC §6662(d)(1)(C)"],
+      authority: ["IRC §199A, as amended by P.L. 119-21 §70105; §199A(d)(2)(A) with §1202(e)(3)(A)", "Treas. Reg. §1.199A-5(b)(2)(vii) (engineering is not consulting) and §1.199A-5(c)(1) (10% rule); Treas. Reg. §1.199A-3(b)(1)(vi)", "Rev. Proc. 2026-35 (2027 thresholds); Rev. Proc. 2025-32 §4.26 (2026); Forms 8995 / 8995-A; IRC §6662(d)(1)(C)"],
       deadline: dl("On the return — but the facts (invoice wording, the mix of work) are fixed as the year unfolds", ""),
     };
   });
@@ -417,6 +448,7 @@ const TaxIdeas = (() => {
     const salary = Math.min(asked, c.projNet);   // a salary can't exceed the profit that pays it — and the text quotes the figure used
     const K = 2750;
     const gain = scorpGain(c, salary, K);
+    const from = c.current && c.today <= `${c.year}-03-15` ? c.year : c.year + 1;   // the year it can still start with
     return {
       id: "scorp", icon: "🏢", tier: "assertive", group: "Rates & structure",
       title: "Elect S-corporation status and pay yourself a reasonable salary",
@@ -427,7 +459,7 @@ const TaxIdeas = (() => {
       est: gain > 500 ? { amount: null, savings: gain, kind: "saves", note: `Net of everything that changes, at a ${$(salary)} salary and your profile's tax rates. A lower salary also lowers the 401(k) employer contribution and your Social Security credits.` } : null,
       steps: [
         "Have your CPA run it with a defensible salary: wage surveys for licensed engineers, what you'd pay someone to do your job, your hours.",
-        `File Form 2553 between January 1 and March 15, ${c.year + 1} to be an S corporation for all of ${c.year + 1}. (Late-election relief exists, but only if S status was genuinely intended from the start of the year.)`,
+        `File Form 2553 between January 1 and March 15, ${from} to be an S corporation for all of ${from}. (Late-election relief exists, but only if S status was genuinely intended from the start of the year.)`,
         "Run real payroll from the first quarter you take money out: W-2 wages, withholding, Forms 941, Virginia withholding and unemployment accounts.",
         "File Form 1120-S (and Virginia Form 502) each year; keep business and personal money strictly separate.",
         "Before electing, check each state you work in: some tax an S corporation where they don't tax a sole proprietor (DC's personal-services exclusion covers only unincorporated businesses).",
@@ -436,7 +468,7 @@ const TaxIdeas = (() => {
       proof: ["A written reasonable-compensation analysis in the file each year (duties, hours, market wage data).", "Payroll records and timely payroll-tax deposits.", "Salary paid before distributions; distributions documented.", "1099s re-issued to the company's EIN, not your Social Security number."],
       line: "Taking distributions while paying yourself little or nothing is the most-litigated S-corporation abuse: courts recharacterise the distributions as wages and add payroll tax, penalties and interest (in Watson a $24,000 salary was reset to $91,044). For a one-engineer firm the IRS's stated view is that receipts from your personal services are wages — so the salary must look like a real PE's pay. The choice is sticky: after electing you generally can't switch back for 60 months. Never claim a retroactive start date you didn't actually intend.",
       authority: ["IRC §§1361, 1362, 1366; Form 2553; Treas. Reg. §301.7701-3(c)(1)(iv), (v)(C)", "Rev. Rul. 59-221; Rev. Rul. 74-44 (distributions taken in place of salary are wages)", "David E. Watson, P.C. v. United States, 668 F.3d 1008 (8th Cir. 2012); Rev. Proc. 2013-30 (late elections)"],
-      deadline: dl(`Form 2553 by March 15, ${c.year + 1}, for ${c.year + 1}`, `${c.year + 1}-03-15`),
+      deadline: dl(`Form 2553 by March 15, ${from}, for ${from}`, `${from}-03-15`),
     };
   });
 
@@ -459,7 +491,7 @@ const TaxIdeas = (() => {
       proof: ["The locality's personal property tax bill, the loan's year-end interest statement, and the mileage log that sets the percentage.", "The preparer's invoice showing the business portion.", "Year-start and year-end odometer readings."],
       line: "State income tax on your business profit is never a Schedule C expense. Don't claim a business percentage higher than the mileage log supports, and don't deduct the same interest or tax twice. Virginia trade-off: once more than 50% of a vehicle's mileage is deducted as business, it no longer qualifies for the locality's personal-use car-tax relief — taking the relief while deducting majority business use is inconsistent and can be billed back.",
       authority: ["IRC §164(a), §164(b)(6)–(7); IRC §163(a)", "IRS Publication 463 (car-loan interest and personal property tax for the self-employed); Rev. Proc. 2019-46 §4.03", "Rev. Rul. 92-29 (tax-preparation fees); Va. Code §58.1-3523"],
-      deadline: yearEndDeadline(c),
+      deadline: claimDeadline(c),
       cta: { label: "Add an expense", route: "expenses", lists: { "exp-list": { filters: { yr: String(c.year) } } } },
     };
   });
@@ -560,7 +592,7 @@ const TaxIdeas = (() => {
     const inspect = trips.filter(m => (m.tripType || "Inspection") === "Inspection");
     const other = trips.length - inspect.length;
     const avg = inspect.length ? U.sum(inspect, m => m.miles) / inspect.length : 0;
-    const noTrip = c.d.workOrders.filter(WO.tripNotLogged);
+    const noTrip = WO.missingTrips(c.year);
     const missingMiles = noTrip.length * avg;
     const rateNow = Store.mileageRateOn(c.current ? c.today : c.yearEnd);
     const amount = missingMiles * rateNow;
@@ -570,7 +602,7 @@ const TaxIdeas = (() => {
       summary: "Because your home office is your principal place of business, the drive from home to a loss site is a business trip, not a commute — every mile, both ways. The same goes for the errands nobody logs: the post office, the bank, the supply store, meeting an adjuster, a seminar. Parking and tolls are deductible on top of the per-mile rate.",
       why: (noTrip.length
         ? `${noTrip.length} inspected job${noTrip.length > 1 ? "s" : ""} in ${c.year} ${noTrip.length > 1 ? "have" : "has"} no trip in the mileage log` + (avg ? ` — at your average of ${U.num(avg, 0)} miles a trip that's about ${U.num(missingMiles, 0)} miles (${$(amount)}) not being deducted. ` : ". ")
-        : `Every inspected ${c.year} job has a trip logged. `) +
+        : `Every job inspected in ${c.year} has a trip logged. `) +
         (other === 0 && trips.length ? `All ${trips.length} trips this year are inspections — no supply runs, bank or post-office trips, meetings or training drives have been logged.` : other ? `${other} non-inspection trip${other > 1 ? "s" : ""} logged.` : ""),
       est: amount > 0 ? { amount, savings: amount * c.rate.schedC, kind: "saves", note: `${U.num(missingMiles, 0)} estimated miles × ${Store.fmtRate(rateNow)} — an estimate to size the gap; only the real, documented trips are deductible.` } : null,
       steps: [
@@ -585,7 +617,7 @@ const TaxIdeas = (() => {
       authority: ["IRC §162(a), §274(d); Temp. Treas. Reg. §1.274-5T(b)(6), (c)", "Rev. Rul. 99-7 (trips from a home that is the principal place of business)", "Rev. Proc. 2019-46; IRS Publication 463"],
       deadline: c.past ? dl(`Before the ${c.year} return is filed — only trips you can document`, "") : yearEndDeadline(c),
       cta: noTrip.length
-        ? { label: "Show jobs missing mileage", route: "workorders", lists: { "wo-list": { filters: { yr: String(c.year), flag: "notrip" } } } }
+        ? { label: "Show jobs missing mileage", route: "workorders", lists: { "wo-list": { filters: { flag: "notrip:" + c.year } } } }
         : { label: "Open the mileage log", route: "mileage", lists: { "mi-list": { filters: { yr: String(c.year) } } } },
     };
   });
@@ -607,7 +639,7 @@ const TaxIdeas = (() => {
       ],
       proof: ["Purchase contract and a photo of the door-jamb label showing GVWR.", "A mileage log for every year of ownership proving the business-use percentage.", "Receipts for the actual operating costs."],
       line: "The popular “any heavy SUV is a full write-off” is wrong three ways: only the business-use share is deductible, only if business use exceeds 50%, and the deduction is taxed back (with self-employment tax) if business use later falls to 50% or less. Claiming 100% business use on the household's only vehicle, ordering in December for January delivery, or switching back to the per-mile rate afterwards all fail. A vehicle expensed this way also loses Virginia's personal-use car-tax relief.",
-      authority: ["IRC §168(k), as amended by P.L. 119-21; §179(b)(5); §280F(b), (d)(5)", "Rev. Proc. 2025-32 §4.24; Rev. Proc. 2019-46 §4.05", "Virginia Tax Bulletin 26-1; IRS Publications 463 and 946"],
+      authority: ["IRC §168(k), as amended by P.L. 119-21; §179(b)(5); §280F(b), (d)(5)", "Rev. Proc. 2026-35 (2027); Rev. Proc. 2025-32 §4.24 (2026); Rev. Proc. 2019-46 §4.05", "Virginia Tax Bulletin 26-1; IRS Publications 463 and 946"],
       deadline: dl(`In service by December 31, ${c.year}`, c.yearEnd),
       needs: c.p.vehiclePlan === "" ? "Tell the tax profile whether you plan to buy a vehicle — this one hides if you don't." : null,
     };
@@ -634,7 +666,7 @@ const TaxIdeas = (() => {
       proof: ["A travel record made at the time: dates away, destination, business purpose.", "Lodging receipts — they also prove you were away overnight.", "The GSA rate for each location."],
       line: "No need to stop for sleep or rest, no meal deduction — lunch on a long day trip is personal. No per diem for lodging, none for personal days added to a trip, none for a spouse who came along, and never per diem plus the actual receipts for the same day.",
       authority: ["IRC §162(a)(2), §274(d), §274(n)(1)", "Rev. Proc. 2019-48 §§4.03, 6.04 (self-employed: meals-and-incidentals rate only)", "United States v. Correll, 389 U.S. 299 (1967); IRS Publication 463"],
-      deadline: yearEndDeadline(c),
+      deadline: claimDeadline(c),
     };
   });
 
@@ -672,7 +704,8 @@ const TaxIdeas = (() => {
       proof: ["Itemised invoices showing each item's price (shipping on the same invoice counts toward the $2,500).", "The election statement in the filed return.", "For cameras, drones and anything also used personally: a record of business use — only the business share is deductible."],
       line: "An item at $2,501 is entirely out of the safe harbor. Don't have a seller split one unit across invoices to get under $2,500 — separately usable items (laptop, monitor, dock) are each tested on their own, but a kit sold as one unit is one item. Section 179 needs more than 50% business use, can't exceed your business income, and is taxed back if business use later drops to 50% or less. The safe-harbor election can't be added on an amended return.",
       authority: ["Treas. Reg. §1.263(a)-1(f); Notice 2015-82 ($2,500)", "IRC §179; IRC §168(k); Treas. Reg. §1.179-5(c)", "Virginia Tax Bulletin 26-1; IRS Publication 946"],
-      deadline: dl(`In service by December 31, ${c.year}; elections made on the return`, c.yearEnd),
+      deadline: c.past ? dl(`The elections are made on the ${c.year} return, for what was in service by December 31`, "")
+        : dl(`In service by December 31, ${c.year}; elections made on the return`, c.yearEnd),
       cta: { label: "Review assets", route: "assets" },
     };
   });
@@ -745,7 +778,7 @@ const TaxIdeas = (() => {
   idea(c => {
     if (!c.current || c.daysLeft == null || c.daysLeft > 61) return null;
     const pending = c.S.workOrders.filter(WO.isPendingInvoice);
-    const fees = U.sum(pending, WO.expectedFee);
+    const fees = U.sum(pending, WO.pendingFee);
     if (fees <= 0) return null;
     return {
       id: "deferincome", icon: "📆", tier: "assertive", group: "Equipment & timing",
@@ -848,7 +881,7 @@ const TaxIdeas = (() => {
       id: "reimbursed", icon: "↩️", tier: "assertive", group: "Commonly missed",
       title: "Deduct the job expenses your client reimbursed",
       summary: "When a client reimburses a job expense on your invoice, the reimbursement is part of what they pay you — and part of the Form 1099-NEC they send. The expense behind it is still your deduction. Leave it off and you pay income tax and self-employment tax on money that only passed through.",
-      why: `${list.length} expense${list.length > 1 ? "s" : ""} in ${c.year} (${$(amount, true)}) ${list.length > 1 ? "are" : "is"} marked reimbursed. To avoid double-counting, this app leaves reimbursed expenses out of its deduction estimate — but the reimbursements are in your income. If your CPA works from these totals, that ${$(amount, true)} is being taxed as profit.`,
+      why: `${list.length} expense${list.length > 1 ? "s" : ""} in ${c.year} (${$(amount, true)}) ${list.length > 1 ? "are" : "is"} marked reimbursed. To avoid double-counting, this app leaves reimbursed expenses out of its deduction estimate — but what the client pays back is in your income, in the year the invoice it was billed on is paid. If your CPA works from these totals, that ${$(amount, true)} is being taxed as profit.`,
       est: { amount, savings: amount * c.rate.schedC, kind: "saves", note: "Applies where the reimbursement was reported as income (it is, when it's on your invoice and your 1099). If a client reimbursed you separately and left it off the 1099, there's nothing to deduct." },
       steps: [
         "Tell your CPA these expenses were reimbursed through invoices and are included in gross receipts — so they belong in Schedule C expenses.",
@@ -896,7 +929,7 @@ const TaxIdeas = (() => {
       proof: ["The bill or receipt, and proof you paid it.", "For mixed-use items, a note of how the business percentage was measured.", "For meals and gifts: who, where and the business reason, written at the time."],
       line: "Only the business share of a mixed-use cost is deductible — claiming 100% of your only phone or the household's only internet connection is deducting a personal expense. Clothing you could wear on a Saturday is personal even if bought for inspections. Education that qualifies you for a different profession isn't deductible. Your own lunch on a same-day trip is personal, and so are routine lunches with colleagues with no business purpose. Don't reconstruct meals or trips that weren't recorded.",
       authority: ["IRC §162(a) (ordinary and necessary); IRC §262 (personal expenses)", "Treas. Reg. §1.162-5 (education); Treas. Reg. §1.274-12 (business meals); IRC §274(b)(1) ($25 gifts)", "IRS Publication 334; IRS Publication 463"],
-      deadline: yearEndDeadline(c),
+      deadline: claimDeadline(c),
       cta: { label: "Add an expense", route: "expenses", lists: { "exp-list": { filters: { yr: String(c.year) } } } },
     };
   });
@@ -916,7 +949,7 @@ const TaxIdeas = (() => {
     proof: ["The sponsorship agreement or invoice describing what was bought.", "A copy of the ad, programme or sponsor board.", "A note on the audience and any resulting contacts or jobs."],
     line: "A gift to your church, your children's school or team, or your alma mater — with no audience that could hire you and nothing received beyond a thank-you — is a charitable contribution, and booking it as advertising is deducting a personal expense. Only the part matched by an expected business return is advertising. Never ask a charity to re-paper a past donation as a sponsorship.",
     authority: ["Treas. Reg. §1.162-15(a) (T.D. 9907): a payment to a charity with a direct business relationship and a commensurate expected return is a business expense", "IRC §162(b); Marquis v. Commissioner, 49 T.C. 695 (1968)"],
-    deadline: yearEndDeadline(c),
+    deadline: claimDeadline(c),
   }));
 
   /* =========================================================
@@ -955,7 +988,8 @@ const TaxIdeas = (() => {
       out.push(it);
     }
     // an alternative steps aside once the idea it stands in for is under way
-    const taken = new Set(out.filter(i => i.status === "done" || i.status === "plan").map(i => i.id));
+    // (planned but too late now: the alternative comes back)
+    const taken = new Set(out.filter(i => i.status === "done" || (i.status === "plan" && !(i.deadline && i.deadline.daysLeft < 0))).map(i => i.id));
     return { ctx: c, ideas: out.filter(i => !(i.altOf && taken.has(i.altOf) && !i.status)) };
   }
 

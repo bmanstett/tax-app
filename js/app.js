@@ -20,6 +20,7 @@ const App = (() => {
       { route: "expenses", icon: "💳", label: "Expenses" },
       { route: "mileage", icon: "🚗", label: "Mileage" },
       { route: "receipts", icon: "📎", label: "Receipts" },
+      { route: "map", icon: "🗺️", label: "Income Map" },
     ]},
     { group: "Tax & Assets", items: [
       { route: "assets", icon: "🛠️", label: "Assets" },
@@ -39,15 +40,37 @@ const App = (() => {
   let currentRoute = "dashboard";
   let viewYearState = null;
 
-  /* ---------- year handling ---------- */
-  function viewYear() { return viewYearState ?? Store.state.settings.taxYear ?? new Date().getFullYear(); }
+  /* ---------- year handling ----------
+     The year in view is the calendar's own: on January 1 every page moves to the new year by
+     itself. Picking another year from the menu holds until this year is picked again, or the
+     app is reopened. */
+  const clockYear = () => new Date().getFullYear();
+  function viewYear() { return viewYearState ?? clockYear(); }
+  function pickYear(y) { viewYearState = Number(y) && Number(y) !== clockYear() ? Number(y) : null; }
 
   function yearsWithData() {
-    const ys = new Set([viewYear(), new Date().getFullYear(), Store.state.settings.taxYear]);
-    for (const r of Store.state.income) { const y = U.yearOf(r.date); if (y) ys.add(y); }
-    for (const r of Store.state.expenses) { const y = U.yearOf(r.date); if (y) ys.add(y); }
-    for (const r of Store.state.mileage) { const y = U.yearOf(r.date); if (y) ys.add(y); }
+    const ys = new Set([viewYear(), clockYear()]), S = Store.state;
+    for (const r of [...S.income, ...S.expenses, ...S.mileage]) ys.add(U.yearOf(r.date));
+    for (const i of S.invoices) ys.add(U.yearOf(i.paymentDate));
+    for (const p of S.taxPayments) ys.add(Number(p.taxYear));
+    for (const y of Store.lossYears()) ys.add(y);
     return [...ys].filter(Boolean).sort((a, b) => b - a);
+  }
+
+  /** The calendar moved on while the app was open (a phone keeps it open for weeks): bring the
+      page along. While something is being typed it waits, and tries again a moment later. */
+  let shownYear = clockYear();
+  function noticeNewYear() {
+    const y = clockYear();
+    if (y === shownYear) return;
+    if (viewYearState === null) {
+      UI.moveListYears(shownYear, y);
+      if (!rerenderIfIdle()) return;
+    }
+    shownYear = y;
+    pickYear(viewYearState);   // the year that was picked may be this one now
+    UI.toast(viewYear() === y ? `📅 ${y} is here — every page now shows ${y}. Pick ${y - 1} from the year menu to finish last year.`
+      : `📅 ${y} is here. You're still looking at ${viewYear()}: pick ${y} from the year menu.`, "default", 9000);
   }
 
   function yearPickerHtml() {
@@ -60,9 +83,11 @@ const App = (() => {
   /** Show a page. freshLists: a deep link (a dashboard tile, "see the new invoice") —
       filters left from earlier are dropped so they can't hide what the link is for.
       lists: the filters the link wants instead, keyed by list ({"wo-list": {filters: {…}}}),
-      so the page opens on exactly the records the tile was counting. */
-  function go(route, { freshLists = false, lists = null } = {}) {
+      so the page opens on exactly the records the tile was counting.
+      year: the tax year to show, when it isn't the one in view. */
+  function go(route, { freshLists = false, lists = null, year = null } = {}) {
     if (!Views[route]) route = "dashboard";
+    if (year) pickYear(year);
     currentRoute = route;
     if (location.hash !== "#/" + route) history.replaceState(null, "", "#/" + route);
     if (freshLists || lists) UI.withFreshLists(() => render(), lists); else render();
@@ -71,6 +96,7 @@ const App = (() => {
   /** Draw the current page. keepScroll: it's the same page with fresh data (a record
       changed, a sync came in), so stay where the user was instead of jumping to the top. */
   function render({ keepScroll = false } = {}) {
+    clearTimeout(redrawTimer);
     const main = document.getElementById("main");
     const scroll = keepScroll ? { main: main.scrollTop, win: window.scrollY } : null;
     main.scrollTop = 0; window.scrollTo(0, 0);
@@ -86,7 +112,12 @@ const App = (() => {
         <button class="btn" onclick="App.go('dashboard')">Back to dashboard</button></div>`;
     }
     const yp = main.querySelector("#year-picker");
-    if (yp) yp.addEventListener("change", e => { viewYearState = Number(e.target.value); render(); });
+    if (yp) yp.addEventListener("change", e => {
+      const from = viewYear();
+      pickYear(e.target.value);
+      UI.moveListYears(from, viewYear());
+      render();
+    });
     refreshNav();
     if (scroll) { main.scrollTop = scroll.main; window.scrollTo(0, scroll.win); }
   }
@@ -95,13 +126,18 @@ const App = (() => {
 
   /** Rerender only if the user isn't mid-edit. Background syncs pull changes from the
       other device at any moment; rebuilding the page under a half-typed field (or an
-      open form) would throw that typing away. Skipping is safe — the next sync pass,
-      or the user's own save, refreshes the page. */
+      open form, or a Settings card not saved yet) would throw that typing away. The page
+      is redrawn as soon as it no longer would. → true when it was redrawn now. */
+  let redrawTimer = 0;
   function rerenderIfIdle() {
+    clearTimeout(redrawTimer);
     const ae = document.activeElement;
-    if (ae && /INPUT|TEXTAREA|SELECT/.test(ae.tagName)) return false;
-    if (document.getElementById("modal-root").children.length) return false;
-    if (document.getElementById("sheet-root").children.length) return false;
+    if ((ae && /INPUT|TEXTAREA|SELECT/.test(ae.tagName)) || UI.unsaved() ||
+        document.getElementById("modal-root").children.length || document.getElementById("sheet-root").children.length ||
+        document.querySelector(".imap.dragging, .imap-card:not([hidden])")) {   // a finger on the Income Map, or its card being read
+      redrawTimer = setTimeout(rerenderIfIdle, 3000);
+      return false;
+    }
     render({ keepScroll: true });
     // a job that came in while a form was open gets its travel question now (never let it
     // fail the caller — syncs and Ledger scans call this)
@@ -166,7 +202,7 @@ const App = (() => {
         { icon: "🛣️", label: "Mileage (full)", action: () => Mileage.openEditor(null) },
         { icon: "📋", label: "Work order", action: () => WO.openEditor(null) },
         { icon: "📄", label: "Import WO PDF", action: () => ImportWO.openImportModal() },
-        { icon: "🧾", label: "Invoice", action: () => Invoices.openEditor(null, { invoiceNumber: Invoices.nextNumber(viewYear()) }) },
+        { icon: "🧾", label: "Invoice", action: () => Invoices.openEditor(null, { invoiceNumber: Invoices.nextNumber() }) },
         { icon: "💵", label: "Income / payment", action: () => Income.openEditor(null) },
         { icon: "📎", label: "Receipt / document", action: () => Receipts.openEditor(null) },
         { icon: "🏛️", label: "Tax payment", action: () => Taxes.addPayment() },
@@ -267,9 +303,11 @@ const App = (() => {
     // the background (Ledger, a sync) wait for an idle moment — these are the moments
     setTimeout(() => WO.noticeArrivals(), 1500);
     const askTravel = () => WO.flushTravelAsk();
-    document.addEventListener("visibilitychange", () => { if (!document.hidden) setTimeout(askTravel, 800); });
-    window.addEventListener("focus", () => setTimeout(askTravel, 800));
-    setInterval(askTravel, 45 * 1000);
+    // the same moments notice a new calendar year (see noticeNewYear)
+    const idleMoment = () => { noticeNewYear(); askTravel(); };
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) setTimeout(idleMoment, 800); });
+    window.addEventListener("focus", () => setTimeout(idleMoment, 800));
+    setInterval(idleMoment, 45 * 1000);
 
     // complete any paid invoice still missing its payment date/method
     setTimeout(() => { if (tidyData({ announce: true }).length) render(); }, 600);

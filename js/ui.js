@@ -136,7 +136,15 @@ const UI = (() => {
     const fields = SCHEMA.fields[entityType];
     const ent = SCHEMA.entities[entityType] || { label: entityType };
     const isNew = !record;
+    /* The record can change while its form is open: a sync brings in the phone's edit, Ledger
+       applies an FCGA revision. The form starts from the record as it is now (not the copy a
+       window was drawn with), and a save sends only what was changed here: everything else
+       keeps the newest value (see newestValues). It used to write every box back, touched or
+       not, over whatever had arrived meanwhile. */
+    const stored = !isNew && SCHEMA.entities[entityType] ? Store.get(entityType, record.id) : null;
+    if (stored) record = stored;
     const values = initValues(fields, record, opts.presets);
+    const opened = { ...values };
     let pendingFile = null;
 
     const m = modal({
@@ -162,6 +170,7 @@ const UI = (() => {
         input.addEventListener(evt, () => {
           if (input.type === "checkbox") values[key] = input.checked;
           else if (input.type === "file") { pendingFile = input.files[0] || null; showFilePreview(input, pendingFile); return; }
+          else if (f && f.type === "date") { const d = U.readDate(input); values[key] = d.problem ? "" : d.iso; }   // ("0202" on the way to 2026 is no year to go by)
           else values[key] = input.value;
           if (f && (f.type === "checkbox" || f.type === "select" || f.type === "usState" || f.type === "client" || f.type === "workorder")) {
             // re-render if any field (or action button) visibility depends on values
@@ -176,12 +185,7 @@ const UI = (() => {
         if (!f || !f.actionBtn || !f.actionBtn.onClick) return;
         btn.addEventListener("click", e => {
           e.preventDefault();
-          // snapshot current inputs so the handler sees what's typed right now
-          form.querySelectorAll("[data-key]").forEach(input => {
-            const k = input.getAttribute("data-key");
-            if (input.type === "checkbox") values[k] = input.checked;
-            else if (input.type !== "file") values[k] = input.value;
-          });
+          snapshot();   // so the handler sees what's typed right now
           f.actionBtn.onClick({
             values, btn,
             setValue: (k, v) => {
@@ -235,8 +239,10 @@ const UI = (() => {
           openForm("client", null, {
             onSave: vals => {
               const rec = Store.add("client", vals);
+              if (!rec) return false;
+              snapshot();   // first: reading the boxes back would put the old client over the new one
               values.clientId = rec.id;
-              snapshotAndRerender();
+              renderFields();
               toast("Client added", "success");
             },
           });
@@ -268,59 +274,85 @@ const UI = (() => {
       }
     }
 
-    function snapshotAndRerender() {
-      // preserve current text inputs before rebuild
+    /** Take what's typed into every box into `values`. */
+    function snapshot() {
       form.querySelectorAll("[data-key]").forEach(input => {
         const key = input.getAttribute("data-key");
         if (input.type === "checkbox") values[key] = input.checked;
         else if (input.type !== "file") values[key] = input.value;
       });
-      renderFields();
+    }
+    function snapshotAndRerender() { snapshot(); renderFields(); }
+
+    /** Boxes that weren't touched keep what the record says now, if that changed since the form opened. */
+    function newestValues(out) {
+      const now = stored && Store.get(entityType, record.id);
+      if (!now) return;
+      const text = v => (v == null || v === false ? "" : String(v));
+      for (const k of Object.keys(out)) {
+        if (text(values[k]) === text(opened[k]) && text(now[k]) !== text(record[k])) out[k] = now[k];
+      }
     }
 
     m.footerEl.querySelector("#form-cancel").addEventListener("click", () => m.close());
     if (!isNew && opts.deleteFn) {
       m.footerEl.querySelector("#form-delete").addEventListener("click", async () => {
+        const note = opts.deleteNote ? opts.deleteNote(record) : "";   // what else the deletion touches
         const ok = await confirm(`Delete ${ent.label.toLowerCase()}?`,
-          "This permanently removes the record. The deletion is noted in the audit log.", { danger: true, confirmLabel: "Delete" });
+          `This permanently removes the record. The deletion is noted in the audit log.${note ? "<br><br>" + U.escapeHtml(note) : ""}`, { danger: true, confirmLabel: "Delete" });
         if (ok) { opts.deleteFn(record); m.close(); }
       });
     }
 
     const saveBtn = m.footerEl.querySelector("#form-save");
+    // Enter in a one-box form saves it; it must never submit the page
+    form.addEventListener("submit", e => { e.preventDefault(); saveBtn.click(); });
     let saving = false;
     saveBtn.addEventListener("click", async () => {
       if (saving) return;   // a second tap while the photo is still being stored used to save the record twice
       // collect + coerce
-      form.querySelectorAll("[data-key]").forEach(input => {
-        const key = input.getAttribute("data-key");
-        if (input.type === "checkbox") values[key] = input.checked;
-        else if (input.type !== "file") values[key] = input.value;
-      });
+      snapshot();
       const out = {};
-      let firstInvalid = null;
+      let firstInvalid = null, firstWhy = "";
       for (const f of fields) {
         if (f.type === "section") continue;
         if (f.showIf && !f.showIf(values)) { out[f.key] = values[f.key]; continue; }
         let v = values[f.key];
         if (["money", "number", "percent"].includes(f.type)) v = v === "" || v == null ? null : Number(v);
         if (f.type === "checkbox") v = !!v;
+        // a date or a number that was only half typed reads as empty: say so, or it saves as blank
+        const input = form.querySelector(`[data-key="${f.key}"]`);
+        let why = "";
+        if (input && f.type === "date") {
+          const d = U.readDate(input);
+          v = values[f.key] = d.iso;
+          why = d.problem;
+        } else if (input && input.type === "number" && input.validity && input.validity.badInput) why = "This isn't a number";
         out[f.key] = v;
         const wrap = form.querySelector(`[data-field-wrap="${f.key}"]`);
         const missing = f.required && (v === "" || v == null || (typeof v === "number" && isNaN(v)));
+        if (missing && !why) why = "Required";
         if (wrap) {
-          wrap.classList.toggle("invalid", !!missing);
+          wrap.classList.toggle("invalid", !!why);
           const msg = wrap.querySelector(".invalid-msg");
           if (msg) msg.remove();
-          if (missing) {
-            wrap.insertAdjacentHTML("beforeend", `<div class="invalid-msg">Required</div>`);
-            if (!firstInvalid) firstInvalid = wrap;
-          }
+          if (why) wrap.insertAdjacentHTML("beforeend", `<div class="invalid-msg">${U.escapeHtml(why)}</div>`);
         }
-        if (missing && !firstInvalid) firstInvalid = wrap;
+        if (why && !firstWhy) { firstInvalid = wrap; firstWhy = why; }
       }
-      if (firstInvalid) { firstInvalid.scrollIntoView({ behavior: "smooth", block: "center" }); toast("Please fill the required fields", "error"); return; }
+      if (firstWhy) {
+        if (firstInvalid) firstInvalid.scrollIntoView({ behavior: "smooth", block: "center" });
+        toast(firstWhy === "Required" ? "Please fill the required fields" : `${firstWhy} — see the box marked in red`, "error", 4000);
+        return;
+      }
       delete out._file;
+      const gone = () => {
+        if (isNew || !SCHEMA.entities[entityType] || Store.get(entityType, record.id)) return false;
+        toast(`This ${ent.label.toLowerCase()} was deleted (possibly on your other device), so there is nothing to save to`, "error", 7000);
+        return true;
+      };
+      if (gone()) return;
+      newestValues(out);
 
       // attach file if present (receipts)
       let replacedAtt = "", storedAtt = "";
@@ -332,9 +364,16 @@ const UI = (() => {
           // Always a new id: sync tells attachments apart by id alone, so a replacement stored
           // under the old id never reached the other device or the backup repo.
           const attId = U.uid("att");
-          replacedAtt = (record && record.attachmentId) || "";
+          replacedAtt = ((stored && Store.get(entityType, record.id)) || record || {}).attachmentId || "";
           await Store.Attachments.put({ id: attId, name: pendingFile.name, type: pendingFile.type, dataUrl });
           storedAtt = attId;
+          // (storing a photo takes a moment, and a sync may have come in meanwhile)
+          if (gone()) {
+            Store.Attachments.delete(attId).catch(() => {});
+            saving = false; saveBtn.disabled = false; saveBtn.textContent = saveLabel;
+            return;
+          }
+          newestValues(out);
           out.attachmentId = attId;
           out.attachmentName = pendingFile.name;
           if (out.status === "Missing" || out.status === "Referenced") out.status = "Attached";
@@ -373,8 +412,8 @@ const UI = (() => {
   }
 
   function fieldHtml(f, values) {
-    if (f.type === "section") return `<div class="form-section-title">${U.escapeHtml(f.label)}</div>`;
     if (f.showIf && !f.showIf(values)) return "";
+    if (f.type === "section") return `<div class="form-section-title">${U.escapeHtml(f.label)}</div>`;
     const val = values[f.key] ?? "";
     const span = f.span2 || f.type === "textarea" ? "span-2" : "";
     const req = f.required ? '<span class="req"> *</span>' : "";
@@ -435,7 +474,7 @@ const UI = (() => {
             <option value="">—</option>
             ${clients.map(c => `<option value="${c.id}" ${val === c.id ? "selected" : ""}>${esc(c.name)}</option>`).join("")}
           </select>
-          <button class="btn btn-sm" data-quickadd-client title="Add new client" style="flex:none">+ New</button>
+          <button type="button" class="btn btn-sm" data-quickadd-client title="Add new client" style="flex:none">+ New</button>
         </div>`);
       }
       case "workorder": {
@@ -454,6 +493,9 @@ const UI = (() => {
       }
       case "expense": {
         const exps = U.sortBy(Store.all("expense"), e => e.date || "", -1).slice(0, 100);
+        // the one it's linked to stays in the list however old it is — left out, a save dropped the link
+        const linked = val && !exps.some(e => e.id === val) && Store.get("expense", val);
+        if (linked) exps.push(linked);
         return wrap(`<select id="fld-${f.key}" data-key="${f.key}">
           <option value="">—</option>
           ${exps.map(e => `<option value="${e.id}" ${val === e.id ? "selected" : ""}>${esc(`${U.fmtDate(e.date)} — ${e.vendor || "?"} — ${U.money(e.amount)}`)}</option>`).join("")}
@@ -543,6 +585,19 @@ const UI = (() => {
   function clearListState() {
     for (const k of Object.keys(listMemory)) delete listMemory[k];
     try { sessionStorage.removeItem(LV_STATE_KEY); } catch (e) { /* no matter */ }
+  }
+
+  /** The year in view changed: a list that was showing the old one shows the new one. (An expense
+      list left on "2026" would otherwise sit under 2027's totals.) */
+  function moveListYears(from, to) {
+    if (from === to) return;
+    const move = s => { for (const k of ["yr", "paidyr"]) if (s && s.filters && String(s.filters[k]) === String(from)) s.filters[k] = String(to); };
+    Object.values(listMemory).forEach(move);
+    try {
+      const all = JSON.parse(sessionStorage.getItem(LV_STATE_KEY)) || {};
+      Object.values(all).forEach(move);
+      sessionStorage.setItem(LV_STATE_KEY, JSON.stringify(all));
+    } catch (e) { /* memory only */ }
   }
 
   /** A new page is being drawn (not a refresh of this one): close any open filter-chip
@@ -742,8 +797,8 @@ const UI = (() => {
       }
       for (const f of cfg.filters || []) {
         const val = stateLV.filters[f.id];
-        if (Array.isArray(val)) { if (val.length) rs = rs.filter(r => val.some(v => f.apply(r, v))); }
-        else if (val) rs = rs.filter(r => f.apply(r, val));
+        if (Array.isArray(val)) { if (val.length) rs = rs.filter(r => val.some(v => f.apply(r, v, stateLV.filters))); }
+        else if (val) rs = rs.filter(r => f.apply(r, val, stateLV.filters));
       }
       const col = cfg.columns[stateLV.sortCol];
       if (col) {
@@ -1036,8 +1091,35 @@ const UI = (() => {
 
   const linkChip = (route, text) => `<a href="#/${route}" style="text-decoration:none">${badge(text, "accent")}</a>`;
 
+  /* ---------- boxes that sit on a page and wait for its own Save button ----------
+     (Settings, Home Office: anything inside a [data-own-save] card) */
+  /** True when a box no longer holds what the page was drawn with. */
+  function touched(box) {
+    if (box.type === "checkbox" || box.type === "radio") return box.checked !== box.defaultChecked;
+    if (box.tagName === "SELECT") return box.selectedIndex !== Math.max([...box.options].findIndex(o => o.defaultSelected), 0);
+    return box.type !== "file" && box.value !== box.defaultValue;
+  }
+  /** What the box holds is saved: from here on, that is what it was drawn with. */
+  function settle(box) {
+    if (box.type === "checkbox" || box.type === "radio") box.defaultChecked = box.checked;
+    else if (box.tagName === "SELECT") { const at = box.selectedIndex; [...box.options].forEach((o, i) => { o.defaultSelected = i === at; }); box.selectedIndex = at; }
+    else if (box.type !== "file") box.defaultValue = box.value;
+  }
+  /** Something typed on the page is still waiting to be saved. */
+  const unsaved = () => [...document.querySelectorAll("#main [data-own-save] input, #main [data-own-save] select, #main [data-own-save] textarea")].some(touched);
+  /** What's wrong with the first box that was only half filled in (a date without its year, "1e" for
+      a number), or "". Such a box reads as empty, and would be saved as blank. */
+  function halfTyped(boxes) {
+    for (const box of boxes) {
+      const why = box.type === "date" ? U.readDate(box).problem : box.validity && box.validity.badInput ? "This isn't a number" : "";
+      if (why) { toast(why, "error", 4500); box.focus(); return why; }
+    }
+    return "";
+  }
+
   return {
+    touched, settle, unsaved, halfTyped,
     toast, modal, confirm, badge, statusBadge, statCard, emptyState, pageHeader,
-    detailGrid, openForm, listView, clearListState, withFreshLists, closeListPanels, sheet, disclaimerHtml, linkChip, viewAttachment, printDoc,
+    detailGrid, openForm, listView, clearListState, moveListYears, withFreshLists, closeListPanels, sheet, disclaimerHtml, linkChip, viewAttachment, printDoc,
   };
 })();

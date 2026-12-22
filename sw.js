@@ -14,6 +14,9 @@
      cache, and switched to in one step. Nothing is stored one
      file at a time, so a download that broke off half-way can
      never leave a new page beside old scripts.
+   - A page that answered too late to be used still brings the
+     cached copy up to date, for the next launch. Where the
+     signal is always slow, the app would never update otherwise.
    - Installing caches the whole app up front, so the very
      next launch already works offline.
    - The update check (js/version.js?ts=…) always goes to the
@@ -74,6 +77,9 @@ async function precache() {
   await Promise.all(got.map(f => cache.put(f.url, new Response(f.body, typed(f.type)))));
   await cache.put("index.html", new Response(html, typed(pageType)));
   await cache.put("./", new Response(html, typed(pageType)));
+  // On the first launch after an update the earlier worker may be doing this same job, and clears
+  // away the other copies when it's done. If it cleared this one, its own is complete and in use.
+  if (!(await caches.has(name))) { currentMemo = null; return false; }
   // the switch: one small write. Until it lands, launches keep using the previous build.
   await (await caches.open(META)).put("current", new Response(name));
   currentMemo = name;
@@ -82,11 +88,13 @@ async function precache() {
 }
 
 /** Remove this app's caches that are no longer in use (earlier builds, and the file-by-file
-    caches of earlier workers). Other sites on the same host are left alone. */
+    caches of earlier workers). Other sites on the same host are left alone, and so is a build
+    begun in the last two minutes: another worker may still be filling it. It goes next time. */
 async function dropOtherBuilds(keepName) {
   const keys = await caches.keys();
+  const filling = k => k.startsWith(BUILD_PREFIX) && Date.now() - Number(k.slice(BUILD_PREFIX.length)) < 120000;
   await Promise.all(keys
-    .filter(k => k.startsWith("anstett-books") && k !== META && k !== keepName)
+    .filter(k => k.startsWith("anstett-books") && k !== META && k !== keepName && !filling(k))
     .map(k => caches.delete(k)));
 }
 
@@ -149,6 +157,10 @@ async function respond(req, e) {
     // not masked by the cached page for ever.)
     if (fresh && (fresh.ok || fresh.type === "opaqueredirect")) return shown(fresh);
     cacheOnlyUntil = Date.now() + 30000;
+    // (a few seconds on, once this launch has taken all its files from the cache: the switch
+    // must not land between them)
+    e.waitUntil(net.then(res => (res.ok ? res.text() : "")).then(html => html &&
+      new Promise(r => setTimeout(r, 5000)).then(() => refreshCache(html))).catch(() => {}));
     return cached;
   }
 
@@ -161,9 +173,16 @@ async function respond(req, e) {
   }
   try {
     // "no-cache" skips the browser's own HTTP cache (it revalidates with the server), so a
-    // new deploy is picked up on the next online launch
-    return await fetch(req, { cache: "no-cache" });
+    // new deploy is picked up on the next online launch. A file that breaks off is asked for once
+    // more: the older copy beside newer files is the last resort.
+    return await fetch(req, { cache: "no-cache" }).catch(err => {
+      if (req.cache === "reload" || !self.navigator.onLine) throw err;
+      return new Promise(r => setTimeout(r, 400)).then(() => fetch(req, { cache: "no-cache" }));
+    });
   } catch (err) {
+    // Sync & refresh is downloading the new version: a copy from the cache would tell it that all
+    // of it arrived, and it would reload into the old one without a word
+    if (req.cache === "reload" && !req.destination) throw err;
     const cached = await cachedCopy();
     if (cached) return cached;
     throw err;

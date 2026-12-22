@@ -85,14 +85,15 @@ Clear it anytime: **Settings → Clear ALL data**, then start fresh.
 
 | Section | What it does |
 |---|---|
-| **Dashboard** | YTD income/expenses/net, **pending fees from work orders not yet invoiced**, tax reserve estimates, **tax-saving ideas still open**, invoice aging, readiness scores, "what needs attention" — every tile and every item is tappable and **opens its list filtered to exactly the records it counts** (tap *Pending Fees* and you see only the jobs awaiting an invoice), including **side-by-side duplicate review** (compare both copies, delete the extra, or keep both) and **one-tap payment-record completion** for invoices marked paid without a date/method |
-| **Work Orders** | Full forensic-engineering job tracker (claim/policy/CAT, insured, loss location, scope, fees, remittance) with **one-tap status changes** (tap the status badge in the list, or the status pipeline in the job detail — dates like report-submitted/invoice/payment are stamped automatically), due-date alerts, quick actions (add mileage/expense/receipt, create invoice, duplicate, export summary), **🧭 Directions** on every job (copies the loss address and opens Google Maps ready to drive), **mileage reimbursable per-mile or as a flat fee** (flows into invoices automatically), a per-job **Travel Deduction — IRS mileage or expenses** (asked the moment a job comes in, and again when it's paid if still unanswered; see below), filters that **stay set when you change a job's status**, and **hands-free status flow** — marking an invoice Sent moves the job to Invoiced; a paid invoice or matching income entry closes it — plus **📄 Import FCGA PDF**: drop an FCGA "Engineer Work Order Form" PDF and every field is parsed into a pre-filled work order (see below) |
+| **Dashboard** | YTD income/expenses/net, **pending fees from work orders not yet invoiced**, **work not paid (losses)**, tax reserve estimates, **tax-saving ideas still open**, invoice aging, readiness scores, "what needs attention" — every tile and every item is tappable and **opens its list filtered to exactly the records it counts** (tap *Pending Fees* and you see only the jobs awaiting an invoice), including **side-by-side duplicate review** (compare both copies, delete the extra, or keep both) and **one-tap payment-record completion** for invoices marked paid without a date/method |
+| **Work Orders** | Full forensic-engineering job tracker (claim/policy/CAT, insured, loss location, scope, fees, remittance) with **one-tap status changes** (tap the status badge in the list, or the status pipeline in the job detail — dates like report-submitted/invoice/payment are stamped automatically), **📉 Mark as loss** for work that can't be invoiced or won't be paid (see below), due-date alerts, quick actions (add mileage/expense/receipt, create invoice, duplicate, export summary), **🧭 Directions** on every job (copies the loss address and opens Google Maps ready to drive), **mileage reimbursable per-mile or as a flat fee** (flows into invoices automatically), a per-job **Travel Deduction — IRS mileage or expenses** (asked the moment a job comes in, and again when it's paid if still unanswered; see below), filters that **stay set when you change a job's status**, and **hands-free status flow** — marking an invoice Sent moves the job to Invoiced; a paid invoice or matching income entry closes it — plus **📄 Import FCGA PDF**: drop an FCGA "Engineer Work Order Form" PDF and every field is parsed into a pre-filled work order (see below) |
 | **Clients** | Rates, terms, W-9/1099 flags, profitability, average payment time, 1099 reconciliation status |
-| **Invoices** | Flat/hourly billing + mileage & expense reimbursements, aging, partial payments, printable invoice, income reconciliation. Marking one paid (or closing its work order) fills the **payment date with that day and the method with ACH / Direct Deposit** unless you set them yourself, and **asks whether the job's travel counts as IRS mileage (the home-office round trip is logged for you) or as expenses** if the job hasn't said yet |
-| **Income** | All money in, 1099 tracking, **state sourcing** (which state's return each dollar belongs on — see below), and the **1099 Reconciliation tool** (compare 1099s received vs. recorded income) |
+| **Invoices** | Flat/hourly billing + mileage & expense reimbursements, aging, partial payments, printable invoice, income reconciliation. **💵 Record payment** (also what opens when you mark an invoice or its job paid) asks for **the day the money reached you**, says which tax year that makes it, and logs the income; the method starts as ACH / Direct Deposit. **↩︎ Not paid after all** takes a payment back. It then **asks whether the job's travel counts as IRS mileage (the home-office round trip is logged for you) or as expenses** if the job hasn't said yet |
+| **Income** | All money in, **counted in the year it was received** (see below), 1099 tracking, **state sourcing** (which state's return each dollar belongs on — see below), and the **1099 Reconciliation tool** (compare 1099s received vs. recorded income) |
 | **Expenses** | Schedule C-style categories, business purpose, **receipt upload right on the expense form** (📷 Take photo / 📁 Choose file with preview) plus **one-tap 📎 Attach on every expense row/card** — no need to open the form; attached receipts open in a viewer from the list; business-use %, reimbursable tracking, CPA-review flags; and **expenses the Crew files in `CYxx\Receipts` are logged by Ledger with the receipt attached** (see below) |
 | **Mileage** | Field-optimized **⚡ Quick trip** logging, **automatic round trips on paid jobs you count as IRS mileage** (badged “Auto” — distance routed from your home base to the loss location), odometer support, the IRS rate by trip date (**2026 has two: 72.5¢ through June, 76¢ from July 1** — applied automatically unless you set your own rate), substantiation score, CSV log export |
 | **Receipts** | Attach photos/PDFs (stored locally in IndexedDB) or reference cloud/paper locations; missing-receipt report |
+| **Income Map** | Where the money comes from: every job's loss location on a map, sized by **income received** or by **number of claims**, for one year or all of them, with a ranked list by county or city (see below) |
 | **Assets** | Equipment purchases flagged for depreciation / Section 179 CPA review |
 | **Home Office** | Square footage, simplified/actual-method inputs, CPA notes, and the house's **utility bills** (electric, gas, water, internet) with a month-by-month coverage grid and the office's share — organizer only; the bills never enter expenses |
 | **Contractors** | Payments, W-9 status, automatic $600 1099-NEC flagging (payments mirror into expenses) |
@@ -101,6 +102,76 @@ Clear it anytime: **Settings → Clear ALL data**, then start fresh.
 | **Reports** | 20+ printable reports incl. the **CPA Year-End Packet** and **IRS Audit-Readiness Packet** (Print → Save as PDF) |
 | **Audit Trail** | Field-level before/after history of every create/edit/delete |
 | **Settings** | Business profile (incl. office state + default field-work split), tax assumptions, mileage rates by year, JSON backup/restore, integrity check, duplicate review, paid-invoice payment-info completion, work-state backfill, mileage backfill for paid jobs, and the **app version + update check** |
+
+## Income counts in the year it's received
+
+You file on the cash basis, so an invoice is not income until it's paid, and it belongs to the
+calendar year the money reached you — not the year the job was done or billed.
+
+- **Billed in December, paid in January** is next year's income. Until it's paid it is in no year's
+  totals at all; it shows as *owed*.
+- **Record payment** is the one place to do it, from the invoice or from the job. Enter the day the
+  money reached you and it says *Counts as 2027 income* before you save. The invoice, the job and
+  the income entry all take that date. A day that hasn't come yet is refused.
+- **Part-payments** each count in the year they arrived. Anything above what the invoice billed is
+  logged as a bonus.
+- **Marking a job Paid or Closed** asks for the payment if none is on the books yet, so "paid" always
+  has its income behind it. Taking *Paid* back off asks whether the money came in at all, and takes
+  what didn't back out of your income. An income entry typed for a job or an invoice marks it paid;
+  deleting the entry asks whether the invoice is unpaid again.
+- **One deposit for several jobs**, already in your Income list as one entry? Untick *Log it as
+  income* when you record each payment (or tap **Already in my income**). The invoice is paid, and
+  the money isn't counted twice.
+- **Changed a payment date?** The income entry moves with it, across New Year included. If the two
+  ever disagree about the year, the invoice asks which day is right.
+- **What needs a look** is on the dashboard: paid invoices and paid jobs with no income logged, income
+  on an invoice that isn't marked paid, the same payment logged twice, and income dated in the future
+  (left out of every total until its day comes).
+
+### The new year
+
+On January 1 every page moves to the new tax year by itself, also when the app has been open on
+your phone since December (it waits until you've finished typing). Last year stays one tap away in
+the year menu, and the dashboard lists what's **still to finish** in it. The Taxes page reminds you
+of last year's Q4 estimated payment until it's logged, and invoice numbers start again at
+`INV-2027-001`.
+
+**Locking** last year freezes what was earned and spent in it, but not the work still under way: a
+December job can still be inspected, invoiced and paid (or marked as a loss) in January, and the
+money counts in the new year.
+
+### Work you did but won't be paid for
+
+**📉 Mark as loss** on the job (also the *Loss* status, and *Write off* on an invoice) records the
+date, the amount that never came in, and why. The job then stops asking for an invoice, an open
+invoice is written off, and it's listed under **Work not paid** for that year on the dashboard, in
+Reports, and in the CPA packet. **↩︎ Not a loss after all**, or picking another status, undoes it and
+the invoice is owed again. A payment that turns up later is recorded as usual: in full it clears the
+loss, and part of it makes the loss that much smaller.
+
+It doesn't lower your taxes: on the cash basis the fee was never income, so there is nothing to
+deduct for it (Treas. Reg. §1.166-1(e)). The job's own costs — miles, supplies — still count.
+
+### Duplicates
+
+The duplicate check compares date, amount and vendor or client, but **two records for different P
+numbers are never called duplicates**, however alike they are: one carrier often pays the same fee
+for two jobs on the same day. Reports of the same job number twice, and entries that match with no job
+to tell them apart, still come up side by side in **Settings → Data health**. Deleting one of a pair
+moves whatever was linked to it onto the one you keep, along with a payment or a billing mark only the
+deleted one had.
+
+## Income Map
+
+**Money → 🗺️ Income Map** puts every job on a map at its loss location. Switch between **Income**
+(money received) and **Claims** (jobs assigned), and between the tax year in view and all years.
+Jobs close together share a circle until you zoom in; tap one to see its jobs. The list beside it
+ranks the counties and cities. Jobs that can't be placed are listed underneath with their amounts,
+so the map and your income always add up.
+
+To place a job, only its loss address goes to OpenStreetMap's free lookup (the service the mileage
+tool already uses), once per address and one a second. The spots stay on the device; they aren't
+synced or backed up. The map pictures come from OpenStreetMap too, so the page needs a connection.
 
 ## Tax Savings — legal ways to lower taxable income
 
@@ -134,9 +205,11 @@ lists what applies to you, biggest saving first.
 - **🖨️ CPA discussion sheet** prints the open ideas with their numbers, authority and a
   tick-box for your CPA.
 
-The dollar limits live in one table per tax year at the top of `js/taxideas.js` (2025 and 2026
-are in; add each new year when the IRS publishes it). The law and figures were checked against
-primary sources in November 2026 for a single-member Virginia PLLC filing Schedule C. Estimates
+The dollar limits live in one table per tax year at the top of `js/taxideas.js` (2025, 2026 and
+2027 are in; add each new year when the IRS publishes it). The law and figures were checked against
+primary sources in November and December 2026 for a single-member Virginia PLLC filing Schedule C.
+In January, with little of the new year on the books, the projection starts from last year's profit.
+Estimates
 are planning numbers from your profile, not a tax calculation — and none of it is tax advice.
 
 ## FCGA work order import
@@ -150,9 +223,9 @@ are planning numbers from your profile, not a tax calculation — and none of it
   $1,300 flat fee), mileage authorization ("Yes, not to exceed 145 miles… ($102)"), and
   remittance instructions.
 - The standard work-order form opens **pre-filled for review** — nothing saves until you hit Add.
-- The client is auto-set to **FCG Associates (FCGA)** (created on first import), duplicates are
-  detected by project/claim number, and after saving, the **original PDF is attached** to the
-  job's documents for your audit trail.
+- The client is auto-set to **FCG Associates (FCGA)** (created on first import). A P number that's
+  already on file asks before it's added again; a new P number on a claim you've worked before is a
+  new job. After saving, the **original PDF is attached** to the job's documents for your audit trail.
 - Scanned or copy-protected PDF? Use the **paste-text fallback** in the same dialog
   (open the PDF, Ctrl+A, Ctrl+C, paste).
 
@@ -179,7 +252,13 @@ scan runs at a time, even with the app open in two windows, so nothing is logged
 - **FCGA re-sent the work order:** applies the changed fields (e.g. mileage No → Yes) only
   where your record still has the old value. Anything you edited yourself is left alone,
   and the job's Internal Notes lists the conflict for you to review. The new PDF is
-  attached too.
+  attached too. When it was re-sent more than once since the last look, every change counts,
+  not just the last one.
+- **You deleted the job in the app:** it stays deleted. **Settings → Ledger** lists it with an
+  **Add it back** button; it also comes back if FCGA re-sends the work order.
+- **Something it can't take** (a locked year, a P# in two folders, an expense file with a mistake)
+  is listed with the reason in **Settings → Ledger** until it's sorted out.
+- **A sync under way goes first**, so a job already entered on the phone isn't added a second time.
 - **Afterwards:** stamps `pipeline.trackerLogged` and `pipeline.trackerWO` (the record it
   logged the job under) in `job.json`, so the agents can confirm the tracker is current and
   the job went in under its own P#.
@@ -386,7 +465,7 @@ the desktop.
 `js/version.js` holds the build stamp, and it's the only place to bump it:
 
 ```js
-const APP_BUILD = { version: "2026.11.11-1", notes: "What changed." };
+const APP_BUILD = { version: "2026.12.21-1", notes: "What changed." };
 ```
 
 Bump it, then `git push` — that's the deploy. Every open copy of the app re-fetches that file in
@@ -430,10 +509,12 @@ js/app.js             router, nav, quick-add, theme
 
 ## Yearly maintenance
 
-1. Each January: check the new **IRS standard mileage rate** (irs.gov). Years left blank in
-   Settings use the published rate built into the app (`IRS_MILEAGE` in `js/store.js` — add the new
-   year there); a year the IRS changes mid-year gets a second rate "from Jul 1". The Tax Savings
-   page flags a rate that doesn't match.
+The pages move to the new year by themselves (see *The new year*); this is what still needs a person.
+
+1. Each January: check the new **IRS standard mileage rate** (irs.gov, usually out in late
+   December). Until a year's rate is in, its trips are figured at the latest one known, and the app
+   says so; enter it in Settings, or add the year to `IRS_MILEAGE` in `js/store.js`. A year the IRS
+   changes mid-year gets a second rate "from Jul 1". The Tax Savings page flags a rate that doesn't match.
 2. Each November: add the new year's limits to `LIMITS` in `js/taxideas.js`, and the Form 1099-NEC
    threshold to `SCHEMA.nec1099Threshold` in `js/schemas.js` if it changed ($600 through 2025,
    $2,000 for 2026, $2,100 for 2027).

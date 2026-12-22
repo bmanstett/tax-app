@@ -10,95 +10,163 @@ window.Views = window.Views || {};
    INCOME
    ================================================================ */
 const Income = (() => {
-  /** Logging income against an invoice reconciles it: amountPaid/status update,
-      and (via Invoices.syncWorkOrder) the work order auto-closes when paid off. */
-  function reconcileInvoice(invoiceId, incomeVals) {
-    if (!invoiceId) return;
-    const inv = Store.get("invoice", invoiceId);
-    if (!inv || ["Paid", "Written Off"].includes(inv.status)) return;
-    // bonus entries don't count toward the invoiced amount
-    const paidSum = U.round2(U.sum(Store.state.income.filter(i => i.invoiceId === invoiceId && i.category !== "Bonus / Incentive Income"), i => i.amount));
-    if (paidSum <= 0.005) return;
-    const total = Store.invoiceTotal(inv);
-    const patch = { amountPaid: Math.min(paidSum, total) };
-    if (paidSum >= total - 0.005) {
-      patch.status = "Paid";
-      patch.paymentDate = inv.paymentDate || incomeVals.date || U.todayISO();
-      if (!inv.paymentMethod && incomeVals.paymentMethod) patch.paymentMethod = incomeVals.paymentMethod;
-    } else {
-      patch.status = "Partial";
-    }
-    const saved = Store.update("invoice", inv.id, patch);
-    if (saved) {
-      UI.toast(`Invoice ${inv.invoiceNumber} → ${patch.status}`, "success");
-      Invoices.syncWorkOrder(saved);
-      Invoices.autoLogWorkOrderMileage(saved);   // paid off → IRS mileage or expenses?
-    }
-  }
-
+  /** Income is dated the day the money arrived, and counts in that year. Logging or changing an
+      entry for an invoice brings the invoice along (its amount paid, status and payment date),
+      and the work order with it — see Invoices.followIncome. */
   function openEditor(rec, presets) {
+    const id = rec ? rec.id : "";
     UI.openForm("income", rec, {
       presets,
-      onSave: vals => {
-        if (!(rec ? Store.update("income", rec.id, vals) : Store.add("income", vals))) return false;   // refused (a locked tax year — the notice says so): the form stays open with what was typed
-        UI.toast(rec ? "Income updated" : "Income added", "success");
-        reconcileInvoice(vals.invoiceId, vals);
-        App.rerender();
+      onSave: (vals, form) => {
+        const was = id ? Store.get("income", id) || rec : null;
+        // a new or changed date has to be one the money can have arrived on
+        if (vals.date > U.todayISO() && !(was && was.date === vals.date)) {
+          UI.toast("That day hasn't come yet. Income counts in the year it's received, so log it once the money is in.", "error", 6000);
+          return false;
+        }
+        fillFromLinks(vals, !was);
+        // the same payment typed in twice counts twice, perhaps in two different years
+        const twice = Invoices.alreadyLogged(vals, was);
+        if (!twice) return save(vals, was);
+        UI.confirm("Is this another payment?", twice, { confirmLabel: "Yes, log it too" })
+          .then(yes => { if (yes && save(vals, was) !== false) form.close(); });
+        return false;   // the form waits underneath for the answer
       },
-      deleteFn: r => { if (Store.remove("income", r.id)) UI.toast("Income deleted"); App.rerender(); },
+      deleteFn: r => {
+        const gone = Store.get("income", r.id) || r;
+        const ok = Store.remove("income", r.id);
+        if (ok) UI.toast("Income deleted");
+        App.rerender();
+        if (ok) Invoices.incomeRemoved(gone.invoiceId);
+      },
     });
+
+    function save(vals, was) {
+      const saved = was ? Store.update("income", was.id, vals) : Store.add("income", vals);
+      if (!saved) return false;   // refused (a locked tax year — the notice says so): the form stays open with what was typed
+      UI.toast(`${was ? "Income updated" : "Income added"} — counts in ${U.yearOf(saved.date)}`, "success");
+      Invoices.followIncome(saved.invoiceId, { method: saved.paymentMethod, entry: saved, was });
+      App.rerender();
+      if (!saved.invoiceId) setTimeout(() => WO.incomeForJob(saved, was), 0);   // no invoice to follow it: the job itself may be paid now
+      // it was taken off an invoice, or lowered: does that invoice still say the money came in?
+      const left = was && was.invoiceId;
+      if (left && (left !== saved.invoiceId || (Number(saved.amount) || 0) < (Number(was.amount) || 0)))
+        setTimeout(() => Invoices.incomeRemoved(left), 0);   // once this form has closed
+    }
   }
 
+  /** Picking the invoice (or the job) says whose money it is: fill the blanks from it, so the
+      client's 1099 total, the job and the by-service figures all include it. A new entry for a
+      job whose one open invoice is for just this much is that invoice's payment, and so is money
+      for a job marked as a loss, when one invoice was written off with it. */
+  function fillFromLinks(vals, isNew) {
+    let inv = Store.get("invoice", vals.invoiceId) || {};
+    if (isNew && !inv.id && vals.workOrderId && vals.category !== Store.BONUS_CATEGORY) {
+      const open = Store.linkedTo("invoice", "workOrderId", vals.workOrderId).filter(Invoices.isOutstanding);
+      if (open.length === 1 && Math.abs(Store.invoiceBalance(open[0]) - (Number(vals.amount) || 0)) < 0.01) {
+        inv = open[0];
+        vals.invoiceId = inv.id;
+      }
+      const job = Store.get("workOrder", vals.workOrderId), lost = job && !open.length && WO.isLoss(job) ? WO.lostInvoices(job) : [];
+      if (lost.length === 1 && (Number(vals.amount) || 0) <= Store.invoiceBalance(lost[0]) + 0.005) {
+        inv = lost[0];
+        vals.invoiceId = inv.id;
+      }
+    }
+    if (!vals.workOrderId) vals.workOrderId = inv.workOrderId || "";
+    const w = Store.get("workOrder", vals.workOrderId) || {};
+    if (!vals.clientId && !String(vals.sourceOther || "").trim()) vals.clientId = inv.clientId || w.clientId || "";
+    if (!vals.serviceType) vals.serviceType = w.serviceType || "";
+  }
+
+  /** Compare each client's 1099-NEC with the income recorded here. A year's forms arrive in the
+      January and February after it, so from January to April this opens on last year. */
   function open1099Tool() {
-    const year = App.viewYear();
-    const rows = Alerts.reconcile1099(year);
+    const today = U.todayISO(), thisYear = U.yearOf(today);
+    let year = App.viewYear();
+    if (year === thisYear && today.slice(5) <= "04-30") year--;
+    let rows = [];
+    const typed = {};   // `${year}:${clientId}` → {received, amount}: what's been entered here, in every year looked at
+    const esc = U.escapeHtml;
+    const years = [...new Set([thisYear, thisYear - 1, year, ...App.yearsWithData()])].sort((a, b) => b - a);
+
     const m = UI.modal({
-      title: `🔀 1099 Reconciliation — ${year}`,
+      title: "🔀 1099 Reconciliation",
       size: "lg",
       body: `
+        <div class="field" style="max-width:190px;margin-bottom:12px"><label for="t99-year">Tax year of the forms</label>
+          <select id="t99-year">${years.map(y => `<option ${y === year ? "selected" : ""}>${y}</option>`).join("")}</select></div>
         <p style="font-size:13px;color:var(--text-2);margin:0 0 12px">Compare each client's 1099-NEC to the income recorded in this app. Mismatches should go to your CPA with an explanation (timing differences are common — e.g. December invoices paid in January).</p>
         <div class="table-wrap"><table class="data-table">
           <thead><tr><th>Client</th><th>Expected</th><th>Received</th><th class="num">1099 amount</th><th class="num">App income (1099)</th><th class="num">Difference</th><th></th></tr></thead>
-          <tbody>
-            ${rows.map((r, i) => `<tr>
-              <td>${U.escapeHtml(r.clientName)}</td>
-              <td>${r.expected ? "Yes" : "No"}</td>
-              <td><input type="checkbox" data-recv="${i}" ${r.received ? "checked" : ""} style="width:18px;height:18px;accent-color:var(--green)"></td>
-              <td class="num"><input type="number" step="0.01" data-amt="${i}" value="${r.amountReceived || ""}" style="width:110px;padding:6px;border:1px solid var(--border-strong);border-radius:7px;background:var(--bg-elev);color:var(--text);text-align:right"></td>
-              <td class="num">${U.money(r.appTotal)}</td>
-              <td class="num" data-diff="${i}" style="font-weight:700;color:${Math.abs(r.difference) > 0.5 && r.received ? "var(--red)" : "var(--green)"}">${r.received ? U.money(r.difference) : "—"}</td>
-              <td>${r.received && Math.abs(r.difference) > 0.5 ? UI.badge("CPA review", "amber") : r.received ? UI.badge("Matches ✓", "green") : UI.badge("Pending", "slate")}</td>
-            </tr>`).join("")}
-            ${!rows.length ? `<tr><td colspan="7" style="text-align:center;color:var(--text-3);padding:22px">No 1099-relevant clients for ${year} yet.</td></tr>` : ""}
-          </tbody>
+          <tbody id="t99-rows"></tbody>
         </table></div>
         <div class="disclaimer-inline">Timing differences between cash received and 1099 box amounts are normal — document the reason and let your CPA make the call.</div>`,
       footer: `<button class="btn btn-left" id="t99-export">⬇️ Export CSV</button>
                <button class="btn" id="t99-cancel">Cancel</button>
                <button class="btn btn-primary" id="t99-save">Save</button>`,
     });
+    const box = (kind, i) => m.body.querySelector(`[data-${kind}="${i}"]`);
+    /** Row i as entered: what's in its boxes. */
+    const entered = i => ({ received: box("recv", i).checked, amount: U.round2(box("amt", i).value) });
+    /** Its difference and badge follow what's typed. */
+    function paint(i) {
+      const r = rows[i], e = entered(i), off = U.round2(e.amount - r.appTotal), bad = e.received && Math.abs(off) > 0.5;
+      const cell = box("diff", i);
+      cell.textContent = e.received ? U.money(off) : "—";
+      cell.style.color = bad ? "var(--red)" : "var(--green)";
+      box("state", i).innerHTML = bad ? UI.badge("CPA review", "amber") : e.received ? UI.badge("Matches ✓", "green") : UI.badge("Pending", "slate");
+    }
+    function draw() {
+      rows = Alerts.reconcile1099(year);
+      m.body.querySelector("#t99-rows").innerHTML = rows.map((r, i) => {
+        const t = typed[`${year}:${r.clientId}`] || { received: r.received, amount: r.amountReceived };
+        return `<tr>
+          <td>${esc(r.clientName)}</td>
+          <td>${r.expected ? "Yes" : "No"}</td>
+          <td><input type="checkbox" data-recv="${i}" aria-label="1099 received from ${esc(r.clientName)}" ${t.received ? "checked" : ""} style="width:18px;height:18px;accent-color:var(--green)"></td>
+          <td class="num"><input type="number" inputmode="decimal" step="0.01" data-amt="${i}" aria-label="1099 amount from ${esc(r.clientName)}" value="${t.amount || ""}" style="width:110px;padding:6px;border:1px solid var(--border-strong);border-radius:7px;background:var(--bg-elev);color:var(--text);text-align:right"></td>
+          <td class="num">${U.money(r.appTotal)}</td>
+          <td class="num" data-diff="${i}" style="font-weight:700"></td>
+          <td data-state="${i}"></td>
+        </tr>`;
+      }).join("") || `<tr><td colspan="7" style="text-align:center;color:var(--text-3);padding:22px">No 1099-relevant clients for ${year} yet.</td></tr>`;
+      rows.forEach((r, i) => paint(i));
+    }
+    draw();
+    m.body.querySelector("#t99-year").addEventListener("change", e => { year = Number(e.target.value); draw(); });
+    m.body.querySelector("#t99-rows").addEventListener("input", e => {
+      const i = e.target.getAttribute("data-amt") ?? e.target.getAttribute("data-recv");
+      if (i == null) return;
+      // an amount with no tick reads as "not received", and the form would be missed
+      if (e.target.hasAttribute("data-amt") && Number(e.target.value) > 0) box("recv", i).checked = true;
+      typed[`${year}:${rows[i].clientId}`] = entered(i);
+      paint(i);
+    });
+
     m.footerEl.querySelector("#t99-cancel").addEventListener("click", () => m.close());
     m.footerEl.querySelector("#t99-save").addEventListener("click", () => {
-      rows.forEach((r, i) => {
-        const received = m.body.querySelector(`[data-recv="${i}"]`).checked;
-        const amt = Number(m.body.querySelector(`[data-amt="${i}"]`).value) || 0;
-        const S = Store.state;
-        let rec = S.form1099s.find(f => f.clientId === r.clientId && Number(f.taxYear) === year);
-        if (!rec) { rec = { id: U.uid("f9"), clientId: r.clientId, taxYear: year, createdAt: U.nowISO() }; S.form1099s.push(rec); }
-        rec.expected = r.expected; rec.received = received; rec.amountReceived = amt;
-        rec.updatedAt = U.nowISO();
-      });
-      Store.save();
-      UI.toast("1099 reconciliation saved", "success");
+      const list = Store.state.form1099s, now = U.nowISO();
+      let n = 0;
+      for (const [key, t] of Object.entries(typed)) {
+        const [y, clientId] = [Number(key.slice(0, 4)), key.slice(5)];
+        let rec = list.find(f => f.clientId === clientId && Number(f.taxYear) === y);
+        if (rec ? (!!rec.received === t.received && (Number(rec.amountReceived) || 0) === t.amount) : (!t.received && !t.amount)) continue;
+        if (!rec) { rec = { id: U.uid("f9"), clientId, taxYear: y, expected: true, createdAt: now }; list.push(rec); }
+        Object.assign(rec, { received: t.received, amountReceived: t.amount, updatedAt: now });
+        n++;
+      }
+      if (n) Store.save();
+      UI.toast(n ? "1099 reconciliation saved" : "Nothing had changed", n ? "success" : "default");
       m.close(); App.rerender();
     });
     m.footerEl.querySelector("#t99-export").addEventListener("click", () => {
-      const csv = U.toCSV(rows, [
+      const csv = U.toCSV(rows.map((r, i) => ({ ...r, ...entered(i) })), [
         { key: "clientName", label: "Client" }, { label: "Tax Year", value: () => year },
         { label: "1099 Expected", value: r => r.expected ? "Yes" : "No" },
         { label: "1099 Received", value: r => r.received ? "Yes" : "No" },
-        { key: "amountReceived", label: "1099 Amount" }, { key: "appTotal", label: "App Income (1099)" },
-        { key: "difference", label: "Difference" },
+        { key: "amount", label: "1099 Amount" }, { key: "appTotal", label: "App Income (1099)" },
+        { label: "Difference", value: r => U.round2(r.amount - r.appTotal) },
       ]);
       U.download(`1099-reconciliation-${year}.csv`, csv, "text/csv");
     });
@@ -117,8 +185,10 @@ Views.income = {
     const unlinked = d.income.filter(i => !i.invoiceId && !i.clientId).length;
     const st = Store.stateIncomeSummary(year);
 
-    el.innerHTML = UI.pageHeader("Income", "Every dollar in — invoiced or not.",
-      `<button class="btn" id="inc-1099">🔀 1099 Reconciliation</button>
+    el.innerHTML = UI.pageHeader("Income", "Every dollar in, counted in the year it was received — whenever the work was done or billed.",
+      `${App.yearPickerHtml()}
+       <button class="btn" id="inc-map">🗺️ Map</button>
+       <button class="btn" id="inc-1099">🔀 1099 Reconciliation</button>
        <button class="btn btn-primary" id="inc-add">＋ Log Income</button>`) + `
       <div class="stat-grid" style="grid-template-columns:repeat(auto-fill,minmax(170px,1fr))">
         ${UI.statCard({ label: `Gross income ${year}`, value: U.money(total), color: "green" })}
@@ -127,9 +197,9 @@ Views.income = {
         ${UI.statCard({ label: "Unlinked entries", value: String(unlinked), sub: unlinked ? "link to client/invoice" : "all linked", color: unlinked ? "amber" : "green" })}
         ${UI.statCard({
           label: "Income by state",
-          value: st.states.length ? st.states.slice(0, 3).map(x => x.state).join(" · ") : "—",
+          value: st.states.length ? st.states.slice(0, 3).map(x => U.escapeHtml(x.state)).join(" · ") : "—",
           sub: st.states.length
-            ? st.states.slice(0, 3).map(x => `${x.state} ${U.money(x.amount, { cents: false })}`).join(" · ") +
+            ? st.states.slice(0, 3).map(x => `${U.escapeHtml(x.state)} ${U.money(x.amount, { cents: false })}`).join(" · ") +
               (st.unassigned.entries ? ` · ${st.unassigned.entries} need a state` : "")
             : "set the field state on your work orders",
           color: st.unassigned.entries ? "amber" : "purple",
@@ -139,6 +209,7 @@ Views.income = {
 
     el.querySelector("#inc-add").addEventListener("click", () => Income.openEditor(null));
     el.querySelector("#inc-1099").addEventListener("click", () => Income.open1099Tool());
+    el.querySelector("#inc-map").addEventListener("click", () => App.go("map"));
 
     // "MD 50% / VA 50%" — where this money was earned, for the CPA's state returns
     const stateText = r => SCHEMA.describeSplit(Store.incomeStateSource(r));
@@ -151,10 +222,10 @@ Views.income = {
 
     UI.listView(el.querySelector("#inc-list"), {
       data: () => Store.all("income"),
-      searchText: i => [Store.clientName(i.clientId), i.sourceOther, i.category, i.serviceType, i.notes, Store.invLabel(i.invoiceId), woNumFor(i), stateText(i)].join(" "),
+      searchText: i => [Store.clientName(Store.incomeClientId(i)), i.sourceOther, i.category, i.serviceType, i.notes, Store.invLabel(i.invoiceId), woNumFor(i), stateText(i)].join(" "),
       filters: [
         { id: "yr", label: "Year", options: App.yearsWithData(), apply: (r, v) => U.yearOf(r.date) === Number(v) },
-        { id: "client", label: "Client", options: () => Store.all("client").map(c => ({ value: c.id, label: c.name })), apply: (r, v) => r.clientId === v },
+        { id: "client", label: "Client", options: () => Store.all("client").map(c => ({ value: c.id, label: c.name })), apply: (r, v) => Store.incomeClientId(r) === v },
         { id: "t99", label: "1099", options: [{ value: "yes", label: "1099 income" }, { value: "no", label: "Non-1099" }], apply: (r, v) => v === "yes" ? !!r.is1099 : !r.is1099 },
         { id: "state", label: "State",
           options: () => [...new Set(Store.all("income").flatMap(r => Store.incomeStateSplit(r).map(p => p.state)))].sort()
@@ -163,16 +234,20 @@ Views.income = {
         { id: "flag", label: "Flag", options: [
             { value: "unlinked", label: "Not linked to an invoice or client" },
             { value: "nostate", label: "Needs a state" },
+            { value: "notpaid", label: "Its invoice isn't marked paid" },
+            { value: "future", label: "Dated in the future" },
             { value: "cpa", label: "CPA review" },
           ],
           apply: (r, v) => v === "unlinked" ? (!r.invoiceId && !r.is1099 && !r.clientId)
             : v === "nostate" ? !Store.incomeStateSplit(r).length
+            : v === "notpaid" ? Invoices.notMarkedPaid(r)
+            : v === "future" ? r.date > U.todayISO()
             : !!r.cpaReview },
       ],
       columns: [
         { label: "Date", value: r => U.fmtDate(r.date), sortVal: r => r.date || "" },
         { label: "Amount", html: r => `<strong>${U.money(r.amount)}</strong>`, sortVal: r => Number(r.amount) || 0, num: true },
-        { label: "Client / source", value: r => Store.clientName(r.clientId) || r.sourceOther || "—" },
+        { label: "Client / source", value: r => r.sourceOther || Store.clientName(Store.incomeClientId(r)) || "—" },
         { label: "Category", value: r => r.category || "—" },
         { label: "Invoice", value: r => Store.invLabel(r.invoiceId) || "—" },
         { label: "Work order", value: r => woNumFor(r) || "—" },
@@ -182,7 +257,7 @@ Views.income = {
               : `${U.escapeHtml(t)}${r.workState ? ` <span title="Overridden on this entry" style="color:var(--text-3)">✎</span>` : ""}`;
           }, sortVal: r => stateText(r) },
         { label: "Method", value: r => r.paymentMethod || "—" },
-        { label: "Flags", html: r => [r.is1099 ? UI.badge("1099", "blue") : "", r.cpaReview ? UI.badge("CPA", "amber") : ""].join(" ") },
+        { label: "Flags", html: r => [r.date > U.todayISO() ? UI.badge("Not here yet", "amber") : "", r.is1099 ? UI.badge("1099", "blue") : "", r.cpaReview ? UI.badge("CPA", "amber") : ""].join(" ") },
       ],
       defaultSort: { col: 0, dir: -1 },
       onRow: r => Income.openEditor(r),
@@ -190,11 +265,11 @@ Views.income = {
         const wo = woNumFor(r);
         return `<div class="record-card">
         <div class="record-card-top">
-          <div class="record-card-title">${U.escapeHtml(Store.clientName(r.clientId) || r.sourceOther || "Income")}</div>
+          <div class="record-card-title">${U.escapeHtml(r.sourceOther || Store.clientName(Store.incomeClientId(r)) || "Income")}</div>
           <div class="record-card-amount" style="color:var(--green)">${U.money(r.amount)}</div>
         </div>
         <div class="record-card-sub">${U.fmtDate(r.date)} · ${U.escapeHtml(r.category || "")}</div>
-        <div class="record-card-meta">${r.is1099 ? UI.badge("1099", "blue") : ""}${r.invoiceId ? UI.badge(Store.invLabel(r.invoiceId), "slate") : ""}${wo ? UI.badge("📋 " + wo, "teal") : ""}${(() => {
+        <div class="record-card-meta">${r.date > U.todayISO() ? UI.badge("Not here yet", "amber") : ""}${r.is1099 ? UI.badge("1099", "blue") : ""}${r.invoiceId ? UI.badge(Store.invLabel(r.invoiceId), "slate") : ""}${wo ? UI.badge("📋 " + wo, "teal") : ""}${(() => {
           const t = stateText(r);
           return t === "—" ? UI.badge("needs state", "amber") : UI.badge("📍 " + t, "purple");
         })()}${r.cpaReview ? UI.badge("CPA review", "amber") : ""}</div>
@@ -264,7 +339,7 @@ const Expenses = (() => {
     if (!String(e.businessPurpose || "").trim()) out.push({ t: "No purpose", c: "red" });
     if (!e.category) out.push({ t: "Uncategorized", c: "red" });
     if (e.cpaReview) out.push({ t: "CPA review", c: "amber" });
-    if (e.reimbursable && !e.reimbursed) out.push({ t: "Bill client", c: "amber" });
+    if (Store.awaitsBilling(e)) out.push({ t: "Bill client", c: "amber" });
     if (e.reimbursable && e.reimbursed && e.deductible !== false) out.push({ t: "Reimbursed+deductible?", c: "amber" });
     if (e.deductible === false) out.push({ t: "Non-deductible", c: "slate" });
     if ((Number(e.businessUsePct) || 100) < 100) out.push({ t: `${e.businessUsePct}% business`, c: "purple" });
@@ -282,10 +357,10 @@ Views.expenses = {
     const deductible = U.sum(d.expenses, Store.expenseDeductibleAmt);
     const missingReceipts = d.expenses.filter(e => !e.receiptStatus || e.receiptStatus === "Missing").length;
     const missingPurpose = d.expenses.filter(e => !String(e.businessPurpose || "").trim()).length;
-    const reimbOpen = U.sum(d.expenses.filter(e => e.reimbursable && !e.reimbursed), e => e.amount);
+    const reimbOpen = U.sum(d.expenses.filter(Store.awaitsBilling), e => e.amount);
 
     el.innerHTML = UI.pageHeader("Expenses", "Schedule C-style expense organizer with substantiation flags.",
-      `<button class="btn" id="exp-export">⬇️ Export CSV</button>
+      `${App.yearPickerHtml()}<button class="btn" id="exp-export">⬇️ Export CSV</button>
        <button class="btn btn-primary" id="exp-add">＋ Add Expense</button>`) + `
       <div class="stat-grid" style="grid-template-columns:repeat(auto-fill,minmax(170px,1fr))">
         ${UI.statCard({ label: `Total spent ${year}`, value: U.money(total), color: "red" })}
@@ -346,7 +421,7 @@ Views.expenses = {
             : v === "nopurpose" ? !String(r.businessPurpose || "").trim()
             : v === "uncategorized" ? !r.category
             : v === "cpa" ? !!r.cpaReview
-            : v === "reimb" ? !!(r.reimbursable && !r.reimbursed)
+            : v === "reimb" ? Store.awaitsBilling(r)
             : v === "partial" ? (Number(r.businessUsePct) || 100) < 100
             : v === "large" ? Alerts.isLargeExpense(r)
             : v === "doubledip" ? !!(r.reimbursable && r.reimbursed && r.deductible !== false)
@@ -431,7 +506,7 @@ Views.receipts = {
     const missingExp = S.expenses.filter(e => U.yearOf(e.date) === year && (!e.receiptStatus || e.receiptStatus === "Missing"));
 
     el.innerHTML = UI.pageHeader("Receipts & Documents", "Attach images/PDFs (stored in this browser) or reference where the original lives.",
-      `<button class="btn btn-primary" id="rc-add">＋ Add Receipt</button>`) + `
+      `${App.yearPickerHtml()}<button class="btn btn-primary" id="rc-add">＋ Add Receipt</button>`) + `
       ${missingExp.length ? `<div class="card" style="border-color:var(--red)">
         <div class="card-title">🚨 Missing receipt report — ${year}</div>
         <div class="card-sub">${missingExp.length} expense(s) have no receipt attached or referenced.</div>

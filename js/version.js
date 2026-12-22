@@ -7,6 +7,6 @@
 "use strict";
 
 const APP_BUILD = {
-  version: "2026.11.11-1",
-  notes: "Sync: unticking a year-end checklist item reaches your other device, the last-backup date survives a sync, and marking a Tax Savings idea no longer overrides a Settings change made on the other device.",
+  version: "2026.12.21-1",
+  notes: "Income counts in the year it reaches you, every page moves to the new tax year by itself, jobs can be marked as a loss, different P numbers are no longer called duplicates, and there is a new Income Map.",
 };

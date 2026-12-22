@@ -117,6 +117,17 @@ const U = {
     return U._f("monthUTC", () => new Intl.DateTimeFormat(undefined, { month: "short", timeZone: "UTC" })).format(Date.UTC(y, m - 1, 1));
   },
 
+  /** What was typed into a date box → {iso, problem}. problem: why it can't be used ("" when it
+      can, or when the box is empty). Half typed, the box reads as empty, and "12/30/26" comes
+      back from the browser as the year 26 — that one means 2026. */
+  readDate(input) {
+    if (input.validity && input.validity.badInput) return { iso: "", problem: "Finish this date: month, day and year" };
+    const [y, ...rest] = String(input.value || "").split("-");
+    if (!rest.length) return { iso: "", problem: "" };
+    const year = Number(y) < 100 ? 2000 + Number(y) : Number(y);
+    return { iso: [year, ...rest].join("-"), problem: year < 1950 || year > 2100 ? `Check the year (${year})` : "" };
+  },
+
   daysBetween(isoA, isoB) {
     const a = U.parseDate(isoA), b = U.parseDate(isoB);
     if (!a || !b) return null;
@@ -207,6 +218,18 @@ const U = {
     return String(s || "").split("\n").map(x => x.trim()).filter(Boolean).join(", ");
   },
 
+  /** An address the way a map service can look it up: without the unit or suite number (they don't
+      know those, and one is enough for the whole address not to be found), and without anything
+      after the ZIP, such as a gate code — that is nobody else's business. */
+  placeText(s) {
+    const line = U.addressLine(s);
+    const zip = [...line.matchAll(/\b([A-Z]{2}),?\s+\d{5}(?:-\d{4})?\b/gi)].find(m => SCHEMA._stateCodes.has(m[1].toUpperCase()));
+    const bare = (zip ? line.slice(0, zip.index + zip[0].length) : line)
+      .replace(/(^|[\s,])(?:\d+(?:st|nd|rd|th)\s+floor\b|(?:(?:unit|apt|apartment|suite|ste|bldg|building|lot|room|rm|floor)\b\.?\s*#?\s*|#\s*)(?:[a-z]?-?\d[\w-]*|[a-z])(?=[\s,]|$))/gi, "$1")
+      .split(",").map(p => p.replace(/\s+/g, " ").trim()).filter(Boolean).join(", ");
+    return bare || line;
+  },
+
   /** Google Maps driving directions to an address. On a phone with the Maps app
       installed this universal link opens the app straight into navigation. */
   mapsDirectionsUrl(address) {
@@ -249,32 +272,45 @@ const U = {
     U._geoAt = at;
     if (at > Date.now()) await new Promise(r => setTimeout(r, at - Date.now()));
     if (key in U._geoCache) return U._geoCache[key];   // answered while we waited
-    const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(q)}`);
+    const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=us&addressdetails=1&q=${encodeURIComponent(q)}`);
     if (!res.ok) throw new Error(`Address lookup failed (${res.status}) — try again in a moment`);
     const js = await res.json();
     U._geoCache[key] = js.length ? js[0] : null;
     return U._geoCache[key];
   },
 
-  /** Address → {coord: "lon,lat", approx, matched}.
+  /** Address → {coord: "lon,lat", approx, matched, address}: address is OpenStreetMap's own
+      breakdown (county, city, state). Throws when nothing matches (err.notFound) or the
+      service can't be reached.
       Plenty of rural and new-build house numbers simply aren't in OpenStreetMap.
       Rather than give up on the whole address, fall back to the street and then
       the town — a few hundred feet of error on a 60-mile drive, flagged as
-      approximate so the trip can say so. */
-  async geocodeDetail(q) {
-    const full = U.addressLine(q);
+      approximate so the trip can say so.
+      near: when the street isn't known, the middle of its ZIP code will do (a dot on the map,
+      never a drive to log). It comes before the town: "Alexandria, VA 22310" is in Fairfax
+      County, and the town's name alone finds the City of Alexandria. */
+  async geocodeDetail(q, { near = false } = {}) {
+    const full = U.placeText(q);
     if (!full) throw new Error("No address to look up");
     const parts = full.split(",").map(s => s.trim()).filter(Boolean);
     const tries = [full];
     // same address minus the house number, then minus the street entirely
     const noNumber = parts.length > 1 ? [parts[0].replace(/^[\d-]+\s+/, ""), ...parts.slice(1)].join(", ") : "";
     if (noNumber && noNumber !== full) tries.push(noNumber);
+    const zip = near && /\b([A-Z]{2}),?\s+(\d{5})(?:-\d{4})?$/i.exec(full);
+    if (zip) tries.push(`${zip[1]} ${zip[2]}`);
     if (parts.length > 1) tries.push(parts.slice(1).join(", "));
+    const state = SCHEMA.stateAtEnd(full);
     for (let i = 0; i < tries.length; i++) {
       const hit = await U._geoLookup(tries[i]);
-      if (hit) return { coord: `${hit.lon},${hit.lat}`, approx: i > 0, matched: hit.display_name || tries[i] };
+      if (!hit) continue;
+      // a street of the same name in another state is the wrong one, and the middle of a whole
+      // state is no place at all
+      const found = String((hit.address || {})["ISO3166-2-lvl4"] || "").replace(/^US-/, "");
+      if ((state && found && found !== state) || Number(hit.place_rank) < 10) continue;
+      return { coord: `${hit.lon},${hit.lat}`, approx: i > 0, matched: hit.display_name || tries[i], address: hit.address || {} };
     }
-    throw new Error(`Couldn't find "${U.truncate(full, 38)}" — use a fuller street address`);
+    throw Object.assign(new Error(`Couldn't find "${U.truncate(full, 38)}" — use a fuller street address`), { notFound: true });
   },
 
   /** Address → "lon,lat". */

@@ -352,6 +352,8 @@ const Sync = (() => {
   let seenRev = -1;        // Store.rev when a full pass last read the books (moves on every save, stored or not)
   let lastHead = "";       // the repo's HEAD when a full pass last ended without writing anything
   let lastFullAt = 0;
+  let tried = false;       // a pass has finished, well or badly, since the app was opened
+  let pulled = false;      // records came in from another device and the page hasn't been told yet
   const FULL_EVERY_MS = 5 * 60 * 1000;
 
   /** force: "Sync now" always looks properly. */
@@ -382,7 +384,7 @@ const Sync = (() => {
       if (remoteState && fingerprint(merged) !== fingerprint(local)) {
         applying = true;
         try { Store.applySynced(merged); } finally { applying = false; }
-        pulledChanges = true;
+        pulledChanges = pulled = true;
       }
 
       seenRev = Store.rev;   // what the repo will hold after this pass; a later edit moves Store.rev on
@@ -412,7 +414,7 @@ const Sync = (() => {
           if (rec) { await putFile(`attachments/${id}.json`, JSON.stringify(rec)); attMoved++; wrote = true; }
         } else if (!localIds.has(id) && remoteIds.has(id)) {
           const txt = await getRaw(`attachments/${id}.json`);
-          if (txt) { await Store.Attachments.put(JSON.parse(txt)); attMoved++; pulledChanges = true; }
+          if (txt) { await Store.Attachments.put(JSON.parse(txt)); attMoved++; pulledChanges = pulled = true; }
         }
       }
       for (const id of remoteIds) {
@@ -434,6 +436,21 @@ const Sync = (() => {
 
   /* ---------- the sync pass (orchestration: one-at-a-time, resilient to conflicts) ---------- */
   let authPausedUntil = 0;   // the token was refused: stop asking (and nagging) for a while
+
+  /** Records came in: bring the page and the to-dos along. Also after a pass that broke off
+      further on (the connection dropped while a photo was going up): the next pass finds nothing
+      new, and the page would go on showing the old figures. */
+  function showPulled() {
+    if (!pulled) return;
+    pulled = false;
+    // Records pulled from another device may predate the payment defaults — tidy them too.
+    // (App and WO are top-level consts, not window properties — a `window.App` test is always
+    // false; sync() only ever runs after every script has loaded, so the names are bound.)
+    // UI follow-ups on pulled records — never let one count as a sync failure
+    try { App.tidyData(); App.rerenderIfIdle(); } catch (e) { console.warn("Post-sync tidy/redraw skipped:", e); }
+    // jobs that arrived from the other device get asked: IRS mileage or expenses?
+    try { WO.noticeArrivals(); } catch (e) { console.warn("Travel question skipped:", e); }
+  }
 
   async function sync({ manual = false } = {}) {
     if (!cfg.enabled || !cfg.token || !cfg.repoFull) return { skipped: true };
@@ -458,15 +475,6 @@ const Sync = (() => {
       }
       setStatus("ok");
       authPausedUntil = 0;   // the token works (a manual retry, or the 403 was a rate limit): automatic passes resume
-      // records pulled from another device may predate the payment defaults — tidy them too
-      // (App and WO are top-level consts, not window properties — a `window.App` test is always
-      // false; sync() only ever runs after every script has loaded, so the names are bound)
-      if (res.pulledChanges) {
-        // UI follow-ups on pulled records — never let one count as a sync failure
-        try { App.tidyData(); App.rerenderIfIdle(); } catch (e) { console.warn("Post-sync tidy/redraw skipped:", e); }
-        // jobs that arrived from the other device get asked: IRS mileage or expenses?
-        try { WO.noticeArrivals(); } catch (e) { console.warn("Travel question skipped:", e); }
-      }
       if (manual) UI.toast("Sync complete ✓", "success");
       return { ok: true, ...res };
     } catch (e) {
@@ -501,6 +509,8 @@ const Sync = (() => {
       return { error: e.message };
     } finally {
       running = false;
+      tried = true;
+      showPulled();
       if (queued) { queued = false; scheduleSync(1200 + Math.random() * 800); }
     }
   }
@@ -579,5 +589,8 @@ const Sync = (() => {
     now: () => sync({ manual: true }),
     get config() { return { enabled: cfg.enabled, repoFull: cfg.repoFull, lastSyncAt: cfg.lastSyncAt, hasToken: !!cfg.token }; },
     get lastError() { return lastError; },
+    /** What the other devices have may still be on its way: a pass is running, or the first one
+        since the app was opened hasn't finished. */
+    get busy() { return cfg.enabled && navigator.onLine && (running || !tried); },
   };
 })();

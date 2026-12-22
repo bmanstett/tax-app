@@ -86,12 +86,16 @@ const Store = (() => {
      `rev` counts changes. Every write path ends in save() or swaps the whole state,
      and each of those bumps it — so anything worked out purely from the records (the
      lookup tables below, a year's slice, its tax summary) can be kept until the next
-     bump. A page that asks the same question for every row it draws now gets it
-     answered once, instead of re-scanning every collection each time. */
+     bump — or midnight, when a day that was still to come arrives (see `received`). A page
+     that asks the same question for every row it draws now gets it answered once, instead
+     of re-scanning every collection each time. */
   let rev = 0;
-  let cacheRev = -1, cacheState = null, cache = new Map();
+  let cacheRev = -1, cacheState = null, cacheUntil = 0, cache = new Map();
   function cached(key, fn) {
-    if (cacheRev !== rev || cacheState !== state) { cache = new Map(); cacheRev = rev; cacheState = state; }
+    if (cacheRev !== rev || cacheState !== state || Date.now() >= cacheUntil) {
+      cache = new Map(); cacheRev = rev; cacheState = state;
+      cacheUntil = new Date().setHours(24, 0, 0, 0);
+    }
     if (cache.has(key)) return cache.get(key);
     const v = fn();
     cache.set(key, v);
@@ -189,6 +193,71 @@ const Store = (() => {
     return true;
   }
 
+  /* What may still change on a record from a locked year. Locking a year freezes its tax
+     records, but the work carries over: a job assigned in December is inspected in January,
+     and a December invoice is paid in February, after the year it was billed in was locked.
+     None of that touches the locked year, because income counts in the year it is received:
+     - a job or an invoice that brought nothing in that year and wasn't settled in it isn't
+       that year's tax record yet: anything about it may change except its own date;
+     - one that was part-paid in it can still make progress (the fields below);
+     - every date involved has to be in an open year (an inspection in the locked year is a
+       trip in the locked year).
+     Anything else — a job or invoice settled in the locked year, a payment that falls in it —
+     is refused, as before. Where a job's folder is (Ledger's link) isn't tax data at all. */
+  const CARRYOVER_FIELDS = {
+    invoice: ["status", "amountPaid", "bonusAmount", "paymentDate", "paymentMethod",
+      "incomeElsewhere", "incomeElsewhereDate", "writtenOffFrom", "writtenOffWith"],
+    workOrder: ["status", "inspectionDate", "reportDueDate", "reportSubmittedDate", "invoiceDate", "paymentDate",
+      "travelMethod", "lossDate", "lossAmount", "lossReason", "lossNotes", "incomeElsewhere"],
+  };
+  const OWN_DATE = { invoice: "invoiceDate", workOrder: "dateAssigned" };
+  const YEAR_DATES = ["inspectionDate", "reportSubmittedDate", "invoiceDate", "paymentDate", "lossDate"];
+  const FOLDER_LINK = ["jobFolder", "intakeKey"];
+  const locked = iso => !!iso && isYearLocked(U.yearOf(iso));
+  const isBlank = v => v === undefined || v === null || v === "" || v === false;
+  const sameValue = (a, b) => (isBlank(a) && isBlank(b)) || JSON.stringify(a) === JSON.stringify(b) || String(a) === String(b);
+
+  /** Settled inside a locked year (or, with no date, settled there as far as anyone knows). */
+  function settledInLocked(rec) {
+    const day = { Paid: rec.paymentDate, Closed: rec.paymentDate, Loss: rec.lossDate };
+    return rec.status in day && (locked(day[rec.status]) || !day[rec.status]);
+  }
+  /** Money logged for this job or invoice in a locked year. */
+  function paidInLocked(type, rec) {
+    const on = (field, id) => linkedTo("income", field, id).some(i => locked(i.date));
+    return type === "invoice" ? locked(rec.paymentDate) || on("invoiceId", rec.id)
+      : on("workOrderId", rec.id) || linkedTo("invoice", "workOrderId", rec.id).some(i => on("invoiceId", i.id));
+  }
+
+  function carriesOver(type, before, after) {
+    const fields = CARRYOVER_FIELDS[type];
+    if (!fields) return false;
+    const changed = Object.keys(after).filter(k => k !== "updatedAt" && !sameValue(before[k], after[k]));
+    if (!changed.length) return false;
+    if (type === "workOrder" && changed.every(k => FOLDER_LINK.includes(k))) return true;
+    if (settledInLocked(before)) return false;   // that is the locked year's own record
+    const open = !paidInLocked(type, before);
+    if (!changed.every(k => fields.includes(k) || (open && k !== OWN_DATE[type]))) return false;
+    // a part-payment that came in then can be added to, not taken back
+    if (locked(before.paymentDate) && (Number(after.amountPaid) || 0) < (Number(before.amountPaid) || 0)) return false;
+    // (a job's invoice date is only a note until it's settled — "submitted" fills it in with that
+    // day — so it may move on to the day the invoice really went out)
+    for (const k of changed.filter(k => YEAR_DATES.includes(k))) {
+      if (locked(after[k]) || (!["paymentDate", "invoiceDate"].includes(k) && locked(before[k]))) return false;
+    }
+    // how the travel counts belongs to the year of the drive
+    if (changed.includes("travelMethod") && locked(after.inspectionDate || after.reportSubmittedDate)) return false;
+    return !locked(U.todayISO());   // a change with no date of its own happens today
+  }
+  /** True when update() would take this change — no notice shown, nothing written. */
+  function canUpdate(type, rec, patch) {
+    const next = { ...rec, ...patch };
+    return !(recordLocked(rec) || recordLocked(next)) || (recordLocked(rec) && carriesOver(type, rec, next));
+  }
+  /** True when add() would take this record. A locked year takes no new ones, except a job that
+      isn't settled in it: assigned on December 30, entered in January. */
+  const canAdd = (type, rec) => !recordLocked(rec) || (type === "workOrder" && !settledInLocked(rec) && !locked(rec.invoiceDate));
+
   /* ---------- year-end checklist ---------- */
   /** Tick or untick a year-end checklist item (Taxes page; the backup and CPA exports tick
       theirs). Every change leaves an audit entry, and sync settles each item by its newest
@@ -233,7 +302,7 @@ const Store = (() => {
   function coll(type) { return state[SCHEMA.entities[type].store]; }
 
   function add(type, data) {
-    if (lockGuard(data)) return null;
+    if (!canAdd(type, data)) { lockGuard(data); return null; }
     const rec = { id: U.uid(type.slice(0, 2)), createdAt: U.nowISO(), updatedAt: U.nowISO(), ...data };
     coll(type).unshift(rec);
     logAudit("created", type, rec, []);
@@ -241,13 +310,18 @@ const Store = (() => {
     return rec;
   }
 
-  function update(type, id, data) {
+  /** background: the app's own bookkeeping on one computer (Ledger's folder link, an FCGA
+      revision), not something you typed. It is stamped just after the version it was based on
+      instead of now, so it still travels to the other devices, but never beats an edit made on
+      the phone that this computer hasn't pulled yet. (Ledger looks again at its next scan.) */
+  function update(type, id, data, { background = false } = {}) {
     const list = coll(type);
     const idx = list.findIndex(r => r.id === id);
     if (idx < 0) return null;
     const before = list[idx];
-    if (lockGuard(before) || lockGuard({ ...before, ...data })) return null;
-    const after = { ...before, ...data, updatedAt: U.nowISO() };
+    if (!canUpdate(type, before, data)) { lockGuard(recordLocked(before) ? before : { ...before, ...data }); return null; }
+    const base = background ? Date.parse(before.updatedAt || before.createdAt || "") : NaN;
+    const after = { ...before, ...data, updatedAt: isNaN(base) ? U.nowISO() : new Date(base + 1).toISOString() };
     const changes = U.diff(before, after, ["updatedAt", "createdAt", "id"]);
     list[idx] = after;
     if (changes.length) logAudit("updated", type, after, changes);
@@ -262,9 +336,11 @@ const Store = (() => {
     if (lockGuard(list[idx])) return false;
     const [rec] = list.splice(idx, 1);
     state.tombstones = state.tombstones || [];
-    state.tombstones.push({ id, type, at: U.nowISO() });
+    // (a deleted job's P# stays on its marker too: the audit trail is capped, and Ledger asks for years)
+    state.tombstones.push({ id, type, at: U.nowISO(), ...(type === "workOrder" && rec.projectNumber ? { projectNumber: String(rec.projectNumber) } : {}) });
     if (state.tombstones.length > 2000) state.tombstones.splice(0, state.tombstones.length - 2000);
-    logAudit("deleted", type, rec, []);
+    // (a job's P# goes with it: that is how Ledger knows not to add a deleted job again)
+    logAudit("deleted", type, rec, type === "workOrder" && rec.projectNumber ? [{ field: "projectNumber", from: rec.projectNumber, to: "" }] : []);
     save();
     return true;
   }
@@ -311,6 +387,70 @@ const Store = (() => {
     return U.round2(svc + (Number(inv.mileageReimb) || 0) + (Number(inv.expenseReimb) || 0) + (Number(inv.otherCharges) || 0));
   }
   function invoiceBalance(inv) { return U.round2(invoiceTotal(inv) - (Number(inv.amountPaid) || 0)); }
+
+  const BONUS_CATEGORY = "Bonus / Incentive Income";
+  /** What an invoice says has been received toward what it billed (one marked Paid with the
+      amount left blank: all of it). A bonus typed into Amount Paid as well as into its own box
+      is left out here, so it isn't counted twice. */
+  function invoiceReceived(inv) {
+    const total = invoiceTotal(inv), bonus = Number(inv.bonusAmount) || 0;
+    const said = Number(inv.amountPaid) || (inv.status === "Paid" ? total : 0);
+    return bonus > 0 && said > total ? U.round2(Math.max(total, said - bonus)) : said;
+  }
+
+  /** Every payment on an invoice, by the day it arrived → [{date, amount, bonus, entry|null,
+      elsewhere, missing}]. The income logged against it is the record. Money the invoice says was
+      paid beyond that is either `elsewhere` (you said another income entry holds it: one deposit
+      for several jobs) or `missing`: never logged, listed on the invoice's payment date — or on
+      no date, when an entry is dated that day already: nobody has said when the rest came. (The
+      invoice's own date never decides a year — billed in December, paid in January is
+      January's money.) */
+  function invoiceReceipts(inv) {
+    const out = linkedTo("income", "invoiceId", inv.id)
+      .map(i => ({ date: i.date || "", amount: Number(i.amount) || 0, bonus: i.category === BONUS_CATEGORY, entry: i }));
+    const short = (said, bonus) => U.round2(said - U.sum(out.filter(r => r.bonus === bonus), r => r.amount));
+    const pay = short(invoiceReceived(inv), false);
+    // (one entry for the whole amount, bonus included, covers the bonus too)
+    const extra = U.round2(short(Number(inv.bonusAmount) || 0, true) + Math.min(pay, 0));
+    let there = Math.max(Number(inv.incomeElsewhere) || 0, 0);
+    const unsaid = out.some(r => !r.bonus && r.date && r.date === inv.paymentDate);
+    for (const [rest, bonus] of [[pay, false], [extra, true]]) {
+      if (!(rest > 0.005)) continue;
+      const held = Math.min(there, rest), gap = U.round2(rest - held);
+      there = U.round2(there - held);
+      if (held > 0.005) out.push({ date: inv.incomeElsewhereDate || inv.paymentDate || "", amount: U.round2(held), bonus, entry: null, elsewhere: true });
+      if (gap > 0.005) out.push({ date: unsaid ? "" : inv.paymentDate || "", amount: gap, bonus, entry: null, missing: true });
+    }
+    return out;
+  }
+  /** What an invoice brought in that is in your income under another entry. */
+  const invoiceElsewhere = inv => (Number(inv.incomeElsewhere) > 0 ? U.round2(U.sum(invoiceReceipts(inv).filter(r => r.elsewhere), r => r.amount)) : 0);
+
+  /** Invoice money received in year y → {total, bonus, unlogged, invoices} — unlogged is the
+      part no income entry records yet; invoices: the ones it came in on. */
+  function invoiceMoneyIn(y) {
+    y = Number(y);
+    return cached("invoiceMoney:" + y, () => {
+      const out = { total: 0, bonus: 0, unlogged: 0, invoices: [] };
+      for (const inv of state.invoices) {
+        const got = invoiceReceipts(inv).filter(r => inYear(r.date, y) && received(r));
+        if (!got.length) continue;
+        out.invoices.push(inv);
+        out.total += U.sum(got, r => r.amount);
+        out.bonus += U.sum(got.filter(r => r.bonus), r => r.amount);
+        out.unlogged += U.sum(got.filter(r => r.missing), r => r.amount);
+      }
+      for (const k of ["total", "bonus", "unlogged"]) out[k] = U.round2(out[k]);
+      return out;
+    });
+  }
+  /** Income logged for an invoice beyond everything it says was billed or paid, bonus included:
+      one payment logged twice (in two different years, perhaps), or a bonus nobody noted. 0 = none. */
+  function invoiceOverLogged(inv) {
+    const logged = U.sum(linkedTo("income", "invoiceId", inv.id), i => i.amount);
+    const over = U.round2(logged - Math.max(invoiceTotal(inv), invoiceReceived(inv)) - (Number(inv.bonusAmount) || 0));
+    return over > 0.005 ? over : 0;
+  }
   function invoiceIsOverdue(inv) {
     return ["Sent", "Partial", "Overdue"].includes(inv.status) &&
       inv.dueDate && U.daysFromToday(inv.dueDate) < 0 && invoiceBalance(inv) > 0.005;
@@ -327,6 +467,10 @@ const Store = (() => {
     2022: [0.585, 0.625], 2023: [0.655], 2024: [0.67], 2025: [0.70],
     2026: [0.725, 0.76],   // Notice 2026-10; Announcement 2026-11 (76¢ from July 1, 2026)
   };
+
+  /** False when nothing says what a year's rate is: not Settings, not the table above. The
+      latest earlier rate stands in until something does. */
+  const mileageRateKnown = year => Number((state.settings.mileageRates || {})[year]) > 0 || !!IRS_MILEAGE[year];
 
   /** The rate for a year — for a split year, the January–June one. */
   function mileageRate(year) {
@@ -355,7 +499,7 @@ const Store = (() => {
   }
   /** The rate that applies to a trip on a given day. */
   function mileageRateOn(iso) {
-    const y = U.yearOf(iso) || state.settings.taxYear;
+    const y = U.yearOf(iso) || new Date().getFullYear();
     const h2 = mileageRateH2(y);
     return h2 != null && Number(String(iso || "").slice(5, 7)) >= 7 ? h2 : mileageRate(y);
   }
@@ -366,7 +510,7 @@ const Store = (() => {
     const h2 = mileageRateH2(year);
     return h2 != null && h2 !== mileageRate(year)
       ? `${fmtRate(mileageRate(year))}/mi Jan–Jun · ${fmtRate(h2)}/mi Jul–Dec`
-      : `${fmtRate(mileageRate(year))}/mi`;
+      : `${fmtRate(mileageRate(year))}/mi${mileageRateKnown(year) ? "" : ` (last known rate, until ${year}'s is set)`}`;
   }
   /** How a year's configured rate compares with the published one.
       → {known, matches, irs: [h1, h2|null], set: [h1, h2|null], extra} where extra is the
@@ -396,7 +540,7 @@ const Store = (() => {
     return true;
   }
   function tripDeduction(trip) {
-    return U.round2((Number(trip.miles) || 0) * mileageRateOn(trip.date || `${state.settings.taxYear}-01-01`));
+    return U.round2((Number(trip.miles) || 0) * mileageRateOn(trip.date));
   }
 
   /* ---------- expense math ---------- */
@@ -410,13 +554,16 @@ const Store = (() => {
 
   /* ---------- year filters ---------- */
   const inYear = (iso, y) => U.yearOf(iso) === Number(y);
+  /** The day it's dated has come. A payment expected next week isn't income yet, whatever has
+      been typed in: it is in no total until its day (and is listed as a to-do until then). */
+  const received = r => !!r.date && r.date <= U.todayISO();
   /** One tax year's slice of every collection. Worked out once per change and shared
       by everything that asks — treat it as read-only (filter/map it, never sort or
       push in place). */
   function yearData(y) {
     y = Number(y);
     return cached("year:" + y, () => ({
-      income: state.income.filter(r => inYear(r.date, y)),
+      income: state.income.filter(r => inYear(r.date, y) && received(r)),
       expenses: state.expenses.filter(r => inYear(r.date, y)),
       mileage: state.mileage.filter(r => inYear(r.date, y)),
       invoices: state.invoices.filter(r => inYear(r.invoiceDate, y)),
@@ -425,6 +572,25 @@ const Store = (() => {
       workOrders: state.workOrders.filter(r => inYear(r.dateAssigned, y) || inYear(r.inspectionDate, y)),
     }));
   }
+
+  /** Jobs marked as a loss in year y — work done that couldn't be billed or collected → {jobs,
+      amount}. The fee was never income, so it is in none of the totals below; what the job
+      cost (its expenses and mileage) is, like any other job's. */
+  function lossSummary(y) {
+    y = Number(y);
+    return cached("loss:" + y, () => {
+      const jobs = state.workOrders.filter(w => w.status === "Loss" && inYear(w.lossDate || w.dateAssigned, y));
+      return { year: y, jobs, amount: U.round2(U.sum(jobs, w => w.lossAmount)) };
+    });
+  }
+  /** The years that have any, newest first. */
+  function lossYears() {
+    return cached("lossYears", () => [...new Set(state.workOrders.filter(w => w.status === "Loss")
+      .map(w => U.yearOf(w.lossDate || w.dateAssigned)).filter(Boolean))].sort((a, b) => b - a));
+  }
+  /** A trip or expense the client should be billed for and hasn't been — unless its job was
+      marked as a loss: there's no one left to bill, so it is the business's own cost. */
+  const awaitsBilling = r => !!r.reimbursable && !r.reimbursed && (get("workOrder", r.workOrderId) || {}).status !== "Loss";
 
   /* ---------- tax estimates (organizer-level, CPA confirms) ---------- */
   function taxSummary(y) {
@@ -510,9 +676,17 @@ const Store = (() => {
   /** The work order behind an income entry — linked directly, else via its invoice. */
   function incomeWorkOrder(inc) {
     if (!inc) return null;
-    const id = inc.workOrderId || (inc.invoiceId ? (get("invoice", inc.invoiceId) || {}).workOrderId : null);
-    return id ? get("workOrder", id) : null;
+    // (a link to a job that was deleted falls through to the invoice's own job)
+    return (inc.workOrderId && get("workOrder", inc.workOrderId)) ||
+      (inc.invoiceId && get("workOrder", (get("invoice", inc.invoiceId) || {}).workOrderId)) || null;
   }
+
+  /** Its client and service type: its own, else its invoice's or its job's. An entry logged with
+      only the invoice picked still belongs in that client's 1099 total. */
+  function incomeClientId(inc) {
+    return inc.clientId || (get("invoice", inc.invoiceId) || {}).clientId || (incomeWorkOrder(inc) || {}).clientId || "";
+  }
+  const incomeServiceType = inc => inc.serviceType || (incomeWorkOrder(inc) || {}).serviceType || "";
 
   /** Where an income entry's state split comes from and what it is.
       → {from: "income"|"workOrder"|"settings", label, workState, officeState, pct} */
@@ -590,37 +764,96 @@ const Store = (() => {
       survives reloads and syncs to the other devices. */
   function dupeKey(ids) { return [...ids].sort().join("~"); }
 
+  /* A number without its dressing: "21688" for "P#21688", "P 21688" or 21688; anything longer
+     ("P#21688-S1", "WO-2026-014") is a number of its own and stays as typed, in lower case. */
+  function plainNumber(v) {
+    const s = String(v ?? "").trim(), m = /^(?:P\s*#?\s*)?(\d+)$/i.exec(s);
+    return m ? m[1] : s.toLowerCase();
+  }
+  /** What a work order goes by: its WO / P number, else its project number. "" when it has neither. */
+  function jobNumber(w) { return plainNumber(w.woNumber) || plainNumber(w.projectNumber); }
+
+  /** Which job a record is for: its linked work order (an income entry's can come through its
+      invoice), else the one named in the record itself — "P#21688", "project 21688", or one of
+      your WO numbers. "" when nothing says, or when it names several. */
+  function jobOf(type, r) {
+    const w = type === "income" ? incomeWorkOrder(r) : get("workOrder", r.workOrderId);
+    if (w) return jobNumber(w) || "id:" + w.id;
+    const inv = (type === "income" && r.invoiceId && get("invoice", r.invoiceId)) || {};
+    const text = [r.businessPurpose, r.serviceDescription, r.destination, r.subcategory, r.sourceRef, r.receiptRef, r.reference,
+      r.invoiceNumber, r.notes, r.auditNotes, inv.invoiceNumber, inv.serviceDescription].filter(Boolean).join(" ").toLowerCase();
+    const named = new Set([...text.matchAll(/\b(?:p|proj(?:ect)?|job|w\.?o\.?|work\s?order)\s*(?:no\.?|number)?\s*[#:]?\s*(\d{4,7})\b(?!-)/g)].map(m => m[1]));
+    for (const x of state.workOrders) {
+      const no = String(x.woNumber || "").trim().toLowerCase();
+      const at = no.length > 4 ? text.indexOf(no) : -1;
+      if (at >= 0 && !/[\w-]/.test(text.charAt(at + no.length)) && !/[\w-]/.test(text.charAt(at - 1))) named.add(jobNumber(x));
+    }
+    return named.size === 1 ? [...named][0] : "";
+  }
+
+  /** True when two look-alike records are plainly for different work: different work orders
+      (P#s), or — for payments that don't say which job — different invoices. */
+  function differentJobs(type, a, b) {
+    if (type === "workOrder") {
+      const pa = plainNumber(a.projectNumber), pb = plainNumber(b.projectNumber);
+      return !!pa && !!pb && pa !== pb;
+    }
+    const ja = jobOf(type, a), jb = jobOf(type, b);
+    if (ja && jb) return ja !== jb;
+    return !!a.invoiceId && !!b.invoiceId && a.invoiceId !== b.invoiceId;
+  }
+
   /** Pairs of records that look like the same thing entered twice.
-      Each: {type, key, ids:[a,b], records:[a,b], label, ignored}.
+      Each: {type, key, ids:[a,b], records:[a,b], label, ignored} — a was entered first.
+      Two records for different work orders (P#s) are never a pair, however alike they are:
+      one client paying two jobs the same fee on the same day is two payments. When either
+      record doesn't say which job it's for, they are still compared.
       Pairs the user marked "keep both" are filtered out unless asked for. */
   function findDuplicates({ includeIgnored = false } = {}) {
+    const all = cached("dupes", scanDuplicates);
+    return includeIgnored ? all : all.filter(p => !p.ignored);
+  }
+  function scanDuplicates() {
     const dupes = [];
     const ignored = new Set(state.dupeIgnores || []);
     const key = (parts) => parts.join("|").toLowerCase();
     const check = (type, list, keyFn, describe) => {
-      const seen = {};
+      const groups = new Map();
       for (const r of list) {
         const k = keyFn(r);
         if (!k) continue;
-        if (seen[k]) {
-          const ids = [seen[k].id, r.id];
-          const pairKey = dupeKey(ids);
-          if (includeIgnored || !ignored.has(pairKey))
-            dupes.push({ type, key: pairKey, ids, records: [seen[k], r], label: describe(r), ignored: ignored.has(pairKey) });
-        }
-        else seen[k] = r;
+        if (groups.has(k)) groups.get(k).push(r); else groups.set(k, [r]);
+      }
+      for (const group of groups.values()) {
+        if (group.length < 2) continue;
+        const recs = U.sortBy(group, r => r.createdAt || "");   // oldest first: the later one is the suspect
+        const couldBeSame = (a, b) => !differentJobs(type, a, b);
+        const pair = (a, b, on) => dupes.push({ type, key: dupeKey([a.id, b.id]), ids: [a.id, b.id], records: [a, b], label: describe(b), ignored: on });
+        // Records you've said are separate stay separate from each other as a set: three charges
+        // reviewed as A–B and A–C aren't brought up again as B–C.
+        const apart = new Map(recs.map(r => [r.id, new Set([r.id])]));
+        recs.forEach((b, i) => recs.slice(0, i).forEach(a => {
+          if (!couldBeSame(a, b) || !ignored.has(dupeKey([a.id, b.id]))) return;
+          pair(a, b, true);
+          const merged = new Set([...apart.get(a.id), ...apart.get(b.id)]);
+          merged.forEach(id => apart.set(id, merged));
+        }));
+        recs.forEach((b, i) => {
+          const a = recs.slice(0, i).find(x => couldBeSame(x, b) && !apart.get(b.id).has(x.id));
+          if (a) pair(a, b, false);
+        });
       }
     };
     check("expense", state.expenses, r => r.date && r.amount ? key([r.date, r.vendor, r.amount]) : null,
       r => `Expense: ${r.vendor} ${U.money(r.amount)} on ${U.fmtDate(r.date)}`);
-    check("income", state.income, r => r.date && r.amount ? key([r.date, r.clientId || r.sourceOther, r.amount]) : null,
+    check("income", state.income, r => r.date && r.amount ? key([r.date, incomeClientId(r) || r.sourceOther, r.amount]) : null,
       r => `Income: ${U.money(r.amount)} on ${U.fmtDate(r.date)}`);
     check("mileage", state.mileage, r => r.date && r.miles ? key([r.date, r.destination, r.miles]) : null,
       r => `Mileage: ${U.num(r.miles, 1)} mi to ${r.destination || "?"} on ${U.fmtDate(r.date)}`);
     check("invoice", state.invoices, r => r.invoiceNumber ? key([r.invoiceNumber]) : null,
       r => `Invoice #: ${r.invoiceNumber} (duplicate number)`);
-    check("workOrder", state.workOrders, r => r.woNumber ? key([r.woNumber]) : null,
-      r => `Work Order #: ${r.woNumber} (duplicate number)`);
+    check("workOrder", state.workOrders, r => jobNumber(r) || null,
+      r => `Work Order #: ${r.woNumber || r.projectNumber} (duplicate number)`);
     return dupes;
   }
 
@@ -672,10 +905,34 @@ const Store = (() => {
         issues.push(`Mileage trip on ${U.fmtDate(m.date)}: odometer end is before start.`);
     }
     for (const i of state.invoices) {
-      if ((Number(i.amountPaid) || 0) - invoiceTotal(i) - (Number(i.bonusAmount) || 0) > 0.01)
-        issues.push(`Invoice ${i.invoiceNumber}: amount paid exceeds invoice total${i.bonusAmount ? " plus bonus" : ""} — if the extra is a bonus, record it in the invoice's Bonus field.`);
+      if ((Number(i.amountPaid) || 0) - invoiceTotal(i) > 0.01)
+        issues.push(`Invoice ${i.invoiceNumber}: Amount Paid is more than it billed. Put the ${U.money(invoiceTotal(i))} it billed in Amount Paid, and anything on top in Bonus.`);
+      if (invoiceOverLogged(i))
+        issues.push(`Invoice ${i.invoiceNumber}: ${U.money(U.sum(linkedTo("income", "invoiceId", i.id), x => x.amount))} is logged as income for it, ${U.money(invoiceOverLogged(i))} more than it billed. If one payment was logged twice, delete the extra entry; if it was a bonus, note it on the invoice.`);
       if (i.status === "Paid" && (!i.paymentDate || !i.paymentMethod))
         issues.push(`Invoice ${i.invoiceNumber} is marked Paid but is missing payment date or method.`);
+    }
+    for (const w of state.workOrders) {
+      if (!w.projectNumber && /^\s*P\s*#?\s*\d{4,}\s*$/i.test(w.woNumber || ""))
+        issues.push(`Work order ${w.woNumber} has no Project #, so Ledger would add it again from its job folder. Open it and save: the number is filled in from the Work Order #.`);
+    }
+    for (const i of state.income) {
+      if (i.date && i.date > U.todayISO())
+        issues.push(`Income "${labelFor("income", i)}" is dated in the future — money counts once it has been received.`);
+    }
+    // the same invoice number on two different jobs isn't a double entry (see findDuplicates),
+    // but two invoices can't go out under one number
+    const byNumber = U.groupBy(state.invoices.filter(i => i.invoiceNumber), i => String(i.invoiceNumber).trim().toLowerCase());
+    for (const list of Object.values(byNumber)) {
+      if (list.some(i => differentJobs("invoice", list[0], i)))
+        issues.push(`Invoice number ${list[0].invoiceNumber} is used on ${list.length} invoices for different jobs — renumber all but one.`);
+    }
+    // two jobs at one address can share a drive, and one drive is one deduction
+    const byDrive = U.groupBy(state.mileage.filter(m => m.date && m.miles && String(m.destination || "").trim()),
+      m => [m.date, String(m.destination).trim().toLowerCase(), m.miles].join("|"));
+    for (const list of Object.values(byDrive)) {
+      if (list.some(m => differentJobs("mileage", list[0], m)))
+        issues.push(`${list.length} trips of ${U.num(list[0].miles, 1)} mi to ${list[0].destination} on ${U.fmtDate(list[0].date)} are logged for different jobs — if you made that drive once, keep the miles on one of them.`);
     }
     return issues;
   }
@@ -724,11 +981,12 @@ const Store = (() => {
     state = migrate(data);
     if (asNewest) {
       const now = U.nowISO();
-      for (const k of ["clients", "workOrders", "invoices", "income", "expenses", "mileage",
-        "receipts", "assets", "contractors", "taxPayments", "form1099s"])   // the collections sync merges
+      // every collection sync merges (the utility bills were missing from a list kept by hand here)
+      for (const k of [...Object.values(SCHEMA.entities).map(e => e.store), "form1099s"])
         for (const r of (state[k] || [])) r.updatedAt = now;
       state.settingsUpdatedAt = now;
       state.homeOffice.updatedAt = now;
+      if (state.settings.taxPlan) state.settings.taxPlan.updatedAt = now;   // it carries its own stamp (taxideas.js)
     }
     rev++;
     logAudit("imported", "settings", { id: "backup" }, [{ field: "restore", from: "", to: obj.exportedAt || "unknown export date" }]);
@@ -892,15 +1150,15 @@ const Store = (() => {
     get rev() { return rev; },
     cached, cachedTurn,
     add, update, remove, get, all, linkedTo,
-    clientName, woLabel, invLabel,
-    invoiceTotal, invoiceBalance, invoiceIsOverdue,
-    mileageRate, mileageRateH2, mileageRateOn, mileageRateText, mileageRateCheck, useIrsMileageRates, fmtRate, IRS_MILEAGE,
+    clientName, woLabel, invLabel, canAdd,
+    invoiceTotal, invoiceBalance, invoiceIsOverdue, invoiceReceived, invoiceReceipts, invoiceElsewhere, invoiceMoneyIn, invoiceOverLogged, BONUS_CATEGORY,
+    mileageRate, mileageRateKnown, mileageRateH2, mileageRateOn, mileageRateText, mileageRateCheck, useIrsMileageRates, fmtRate, IRS_MILEAGE,
     tripDeduction, expenseDeductibleAmt,
-    yearData, taxSummary, billMonthOf, officePct, officeBillSummary,
-    incomeWorkOrder, incomeStateSource, incomeStateSplit, stateIncomeSummary,
-    findDuplicates, setDuplicateIgnored, statusChangedAt, integrityCheck,
+    yearData, received, taxSummary, lossSummary, lossYears, awaitsBilling, billMonthOf, officePct, officeBillSummary,
+    incomeWorkOrder, incomeClientId, incomeServiceType, incomeStateSource, incomeStateSplit, stateIncomeSummary,
+    findDuplicates, setDuplicateIgnored, plainNumber, jobNumber, statusChangedAt, integrityCheck,
     exportJSON, importJSON, validateImport, resetAll, applySynced,
-    isYearLocked, recordLocked, setYearCheck, backupDue, markBackedUp, markSettingsChanged,
+    isYearLocked, recordLocked, canUpdate, setYearCheck, backupDue, markBackedUp, markSettingsChanged,
     isFactorySettings, officeAddress,
     /** A route longer than this each way is refused when logged automatically and needs your
         OK when calculated in a form: the longest real drive so far is about 190 miles, and a

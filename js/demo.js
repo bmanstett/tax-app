@@ -9,7 +9,7 @@ const Demo = (() => {
 
   function load() {
     const S = Store.state;
-    const y = S.settings.taxYear || new Date().getFullYear();
+    const y = new Date().getFullYear();   // the year every page opens on
     const D = (m, d) => `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
     const now = U.nowISO();
     const mk = (prefix) => U.uid(prefix);
@@ -29,7 +29,8 @@ const Demo = (() => {
     const w4 = { id: mk("wo"), createdAt: now, updatedAt: now, ...woDefaults, woNumber: `WO-${y}-063`, projectNumber: "KCG-7920", clientId: c1.id, status: "Scheduled", dateAssigned: D(6, 18), insuranceCarrier: "Allied Mutual", claimNumber: "AM-55-124903", dateOfLoss: D(6, 10), jobType: "Vehicle Impact", residentialCommercial: "Residential", insuredName: "P. Okafor", lossLocation: "9 Ridgeview Ct, Butler, PA 16001", descriptionOfLoss: "Vehicle struck attached garage; header and jamb displacement.", scopeOfService: "Structural evaluation of garage framing and foundation at impact area.", inspectionDate: D(7, 9), reportDueDate: D(7, 23), flatFee: 1450, internalNotes: "Insured prefers morning appointment." };
     const w5 = { id: mk("wo"), createdAt: now, updatedAt: now, ...woDefaults, woNumber: `WO-${y}-065`, projectNumber: "HB-EXP-114", clientId: c3.id, status: "Report Drafting", dateAssigned: D(6, 24), feeType: "Hourly", hourlyRate: 250, estimatedHours: 20, actualHours: 9, jobType: "Structural", residentialCommercial: "Commercial", insuredName: "(Litigation — Chestnut Partners)", lossLocation: "1200 Chestnut St, Philadelphia, PA", descriptionOfLoss: "Alleged construction defect; facade cracking at brick veneer.", scopeOfService: "Document review, site observation, and expert opinion letter.", reportDueDate: D(7, 31), attorneyContact: "Elaine Boyce, Esq.", attorneyPhoneEmail: "610-555-0155 / eboyce@hartwellboyce.example", internalNotes: "Track hours carefully — hourly engagement.", mileageAllowed: false };
     const w6 = { id: mk("wo"), createdAt: now, updatedAt: now, ...woDefaults, woNumber: `WO-${y}-066`, projectNumber: "KCG-7944", clientId: c1.id, status: "New", dateAssigned: D(7, 2), insuranceCarrier: "Allied Mutual", claimNumber: "AM-55-125511", dateOfLoss: D(6, 28), jobType: "Roof", residentialCommercial: "Residential", insuredName: "S. Delgado", lossLocation: "310 Maple Ave, Beaver, PA 15009", descriptionOfLoss: "Reported storm-related roof leak over kitchen.", scopeOfService: "Roof inspection; determine cause of leak (storm vs. maintenance).", reportDueDate: D(7, 30), flatFee: 1450 };
-    S.workOrders.push(w6, w5, w4, w3, w2, w1);
+    const w7 = { id: mk("wo"), createdAt: now, updatedAt: now, ...woDefaults, woNumber: `WO-${y}-047`, projectNumber: "MAS-2188", clientId: c2.id, status: "Loss", dateAssigned: D(3, 9), insuranceCarrier: "Provident Property & Casualty", claimNumber: "PPC-90-31980", dateOfLoss: D(2, 27), jobType: "Wind", residentialCommercial: "Residential", insuredName: "L. Marchetti", lossLocation: "55 Hillcrest Rd, Washington, PA 15301", descriptionOfLoss: "Fence and shed roof damage after wind event.", inspectionDate: D(3, 16), flatFee: 1600, lossDate: D(4, 6), lossAmount: 1600, lossReason: "Claim withdrawn or cancelled after work was done", lossNotes: "Insured withdrew the claim two weeks after the inspection. Meridian won't accept an invoice.", travelMethod: "IRS mileage" };
+    S.workOrders.push(w6, w5, w4, w3, w2, w7, w1);
 
     /* ---- Invoices ---- */
     const i1 = { id: mk("in"), createdAt: now, updatedAt: now, invoiceNumber: `INV-${y}-009`, clientId: c1.id, workOrderId: w1.id, invoiceDate: D(2, 24), dueDate: D(3, 26), status: "Paid", serviceDescription: `Forensic engineering report — wind damage assessment, claim AM-55-118842 (${w1.woNumber})`, feeType: "Flat Fee", flatFee: 1450, mileageReimb: 46.20, expenseReimb: 12, otherCharges: 0, amountPaid: 1508.20, paymentDate: D(3, 20), paymentMethod: "ACH / Direct Deposit", notes: "" };
@@ -74,6 +75,7 @@ const Demo = (() => {
     });
     S.mileage.push(
       M(2, 12, "218 Orchard Ln, Greensburg PA", 66, "Roof inspection — Kowalski wind claim (WO-041)", { clientId: c1.id, workOrderId: w1.id, reimbursed: true, parking: 12 }),
+      M(3, 16, "55 Hillcrest Rd, Washington PA", 74, "Wind inspection — Marchetti (WO-047); claim later withdrawn", { clientId: c2.id, workOrderId: w7.id, reimbursable: false }),
       M(4, 22, "77 Fernwood Dr, Cranberry Twp PA", 58, "Hail inspection — Nguyen (WO-052)", { clientId: c1.id, workOrderId: w2.id }),
       M(5, 9, "1421 Federal St, Pittsburgh PA", 57, "Structural inspection — Bella Vista water loss (WO-057)", { clientId: c2.id, workOrderId: w3.id, parking: 18 }),
       M(5, 15, "Staples, Cranberry Twp", 14, "Office supply run — report materials", { tripType: "Supply Run", reimbursable: false }),

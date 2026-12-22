@@ -33,7 +33,7 @@ Views.assets = {
 
     el.innerHTML = UI.pageHeader("Supplies, Tools & Assets",
       "Larger purchases that may need depreciation or Section 179 review. The app organizes them; your CPA decides the treatment.",
-      `<button class="btn btn-primary" id="as-add">＋ Add Asset</button>`) + `
+      `${App.yearPickerHtml()}<button class="btn btn-primary" id="as-add">＋ Add Asset</button>`) + `
       <div class="stat-grid" style="grid-template-columns:repeat(auto-fill,minmax(170px,1fr))">
         ${UI.statCard({ label: "Active assets", value: String(active.length), sub: U.money(U.sum(active, a => a.cost), { cents: false }) + " total cost" })}
         ${UI.statCard({ label: "Awaiting CPA review", value: String(needsReview.length), color: needsReview.length ? "amber" : "green" })}
@@ -145,7 +145,7 @@ Views.homeoffice = {
       "Organizes home-office facts and the house's utility bills for your CPA. The app does not determine deductibility.",
       `${App.yearPickerHtml()}<button class="btn btn-primary" id="ob-add">＋ Add Utility Bill</button>`) + `
       <div class="grid-2">
-        <div class="card">
+        <div class="card" data-own-save>
           <div class="card-title">🏠 Home office details</div>
           <div class="checkbox-field">
             <input type="checkbox" id="ho-excl" ${ho.usedRegularlyExclusively ? "checked" : ""}>
@@ -230,22 +230,26 @@ Views.homeoffice = {
     });
 
     el.querySelector("#ho-save").addEventListener("click", () => {
-      const g = id => el.querySelector(id);
-      const patch = {
-        usedRegularlyExclusively: g("#ho-excl").checked,
-        address: g("#ho-addr").value.trim(),
-        officeSqFt: Number(g("#ho-office").value) || 0,
-        homeSqFt: Number(g("#ho-home").value) || 0,
-        utilities: Number(g("#ho-util").value) || 0,
-        internet: Number(g("#ho-inet").value) || 0,
-        insurance: Number(g("#ho-ins").value) || 0,
-        repairs: Number(g("#ho-rep").value) || 0,
-        mortgageInterestRentNote: g("#ho-mort").value,
-        propertyTaxNote: g("#ho-ptax").value,
-        cpaNotes: g("#ho-notes").value,
-        cpaReview: g("#ho-review").checked,
-        updatedAt: U.nowISO(),
-      };
+      const text = b => b.value.trim(), num = b => Number(b.value) || 0, tick = b => b.checked;
+      const boxes = Object.entries({
+        usedRegularlyExclusively: ["#ho-excl", tick],
+        address: ["#ho-addr", text],
+        officeSqFt: ["#ho-office", num],
+        homeSqFt: ["#ho-home", num],
+        utilities: ["#ho-util", num],
+        internet: ["#ho-inet", num],
+        insurance: ["#ho-ins", num],
+        repairs: ["#ho-rep", num],
+        mortgageInterestRentNote: ["#ho-mort", b => b.value],
+        propertyTaxNote: ["#ho-ptax", b => b.value],
+        cpaNotes: ["#ho-notes", b => b.value],
+        cpaReview: ["#ho-review", tick],
+      }).map(([key, [id, read]]) => ({ key, read, box: el.querySelector(id) }));
+      if (UI.halfTyped(boxes.map(b => b.box))) return;
+      // only what was changed here: the other device may have changed the rest since this page was drawn
+      const changed = boxes.filter(b => UI.touched(b.box));
+      if (!changed.length) { UI.toast("Nothing here has changed since it was last saved"); return; }
+      const patch = { ...Object.fromEntries(changed.map(b => [b.key, b.read(b.box)])), updatedAt: U.nowISO() };
       const changes = U.diff(Store.state.homeOffice, { ...Store.state.homeOffice, ...patch });
       Object.assign(Store.state.homeOffice, patch);
       if (changes.length) Store.logAudit("updated", "settings", { id: "homeOffice" }, changes);
@@ -266,12 +270,11 @@ const Contractors = (() => {
   function openEditor(rec) {
     UI.openForm("contractor", rec, {
       onSave: vals => {
-        if (rec) Store.update("contractor", rec.id, vals);
-        else Store.add("contractor", { ...vals, payments: [] });
+        if (!(rec ? Store.update("contractor", rec.id, vals) : Store.add("contractor", { ...vals, payments: [] }))) return false;
         UI.toast(rec ? "Contractor updated" : "Contractor added", "success");
         App.rerender();
       },
-      deleteFn: r => { Store.remove("contractor", r.id); UI.toast("Contractor deleted"); App.rerender(); },
+      deleteFn: r => { if (Store.remove("contractor", r.id)) UI.toast("Contractor deleted"); App.rerender(); },
     });
   }
   function addPayment(c) {
@@ -279,19 +282,23 @@ const Contractors = (() => {
       title: `Payment to ${c.name}`,
       onSave: vals => {
         const rec = Store.get("contractor", c.id);
+        if (!rec) { UI.toast("That contractor was deleted (possibly on your other device), so the payment wasn't saved", "error", 5500); return false; }
         const payments = [...(rec.payments || []), { id: U.uid("cp"), ...vals }];
         const patch = { payments };
         if (U.sum(payments.filter(p => U.yearOf(p.date) === U.yearOf(vals.date)), p => p.amount) >= SCHEMA.nec1099Threshold(U.yearOf(vals.date))) patch.may1099 = true;
-        Store.update("contractor", c.id, patch);
-        // mirror into expenses so it flows to Schedule C organizer
-        Store.add("expense", {
+        // the expense first, so it flows to the Schedule C organizer. A locked tax year refuses it
+        // (the notice says so), and then the contractor's total mustn't count the payment either.
+        const exp = Store.add("expense", {
           date: vals.date, vendor: c.businessName || c.name, amount: vals.amount,
           paymentMethod: vals.paymentMethod || "", category: "Contractors / Subcontractors",
           businessPurpose: vals.notes || `Subcontracted services — ${c.name}`,
-          workOrderId: vals.workOrderId || "", receiptStatus: "Referenced",
+          workOrderId: vals.workOrderId || "", clientId: (Store.get("workOrder", vals.workOrderId) || {}).clientId || "",
+          receiptStatus: "Referenced",
           receiptRef: `Contractor payment — ${c.name}`, deductible: true, businessUsePct: 100,
           notes: "Auto-created from contractor payment.",
         });
+        if (!exp) return false;
+        Store.update("contractor", c.id, patch);
         UI.toast("Payment recorded (expense entry auto-created)", "success");
         App.rerender();
       },
@@ -344,7 +351,7 @@ Views.contractors = {
 
     el.innerHTML = UI.pageHeader("Contractors & 1099s",
       "Track who you pay so year-end 1099-NEC review is painless. Store W-9s securely outside this app.",
-      `<button class="btn btn-primary" id="ct-add">＋ Add Contractor</button>`) + `
+      `${App.yearPickerHtml()}<button class="btn btn-primary" id="ct-add">＋ Add Contractor</button>`) + `
       <div class="stat-grid" style="grid-template-columns:repeat(auto-fill,minmax(170px,1fr))">
         ${UI.statCard({ label: `Paid to contractors ${year}`, value: U.money(totalPaid) })}
         ${UI.statCard({ label: "Likely need 1099-NEC", value: String(need1099.length), sub: `${U.money(nec, { cents: false })}+ paid in ${year} — CPA confirms`, color: need1099.length ? "amber" : "green" })}
