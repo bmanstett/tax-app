@@ -7,6 +7,6 @@
 "use strict";
 
 const APP_BUILD = {
-  version: "2026.12.23-1",
-  notes: "Ledger keeps a job folder with the job's own work order. When you add a second work order under the same Project # (a Supplemental, say), the folder, its work-order PDF, FCGA's changes, the Crew's expenses and the job.json stamp no longer move to it just because it is the newer one: a work order whose number is just the P# comes first. A folder stamped under a supplemental that is still on file is put right at the next check. Importing a work order that is already on file names one whose number is just the P# before one that only shares its Project #, and the delete message says where the job folder goes.",
+  version: "2026.12.23-2",
+  notes: "Ledger no longer repeats its locked-year line in a job's agent log while job.json can't be stamped. Previously the log got that line at every check until the stamp went in. Now a re-sent work order that a locked tax year keeps out of your record gets the line once, and Ledger remembers that in this browser. Ledger also leaves alone an agent log it can't read at that moment; before, its line could replace the log. Your record, the notice in Settings and the format of job.json are as before.",
 };
