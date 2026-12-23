@@ -10,15 +10,22 @@
      • adds work orders it hasn't seen, with the work-order PDF attached;
      • applies FCGA revisions (e.g. mileage No → Yes) to existing work
        orders, without overwriting fields you have edited yourself;
-     • stamps job.json so the agent knows the tracker is up to date;
+     • stamps job.json so the agent knows the tracker is up to date, and
+       puts the stamp right where it names another work order of the job;
      • asks, for each new job, how its travel counts (IRS mileage or
        expenses) — the app's own question; nothing of it goes into job.json.
    A job you delete in the app stays deleted: its folder is left out until
    you ask for it back (Settings → Ledger) or FCGA re-sends the work order.
+   (While another work order carries its P#, the folder goes with that one.)
    A job folder and a tracker record are matched by project number (P#)
    only. FCGA gives every assignment its own P#, even a second or third
    report on a claim it has worked before, so the same claim number on a
    new P# is always a new work order, never a revision of the old one.
+   When you have entered a second work order under a job's own project
+   number (a "- Supplemental" for more work on it), the folder stays with
+   the job's own record: the one numbered as the plain P#. With none or
+   several numbered that way, it is the one Ledger has already filed, then
+   the one entered first (findExisting has the rule in full).
 
    Expenses: the Crew saves a receipt into Work Orders\CYxx\Receipts\ and
    writes a "<name>.expense.json" beside it (this app's expense field
@@ -154,11 +161,65 @@ const Inbox = (() => {
   /** The tracker record for this work order: same project number, nothing else.
       Never by claim number: FCGA opens a new P# for every assignment, including a
       supplement or a third report on the same claim, and each is its own work order.
-      (Before 2026-09-29 a claim-number match filed P#21688 onto P#21548.) */
+      (Before 2026-09-29 a claim-number match filed P#21688 onto P#21548.)
+      When several records carry the number (a "- Supplemental" entered under the job's own
+      Project #, a job that got in twice), the folder goes with the job's own record, not with
+      whichever comes first in the list. These tests in turn, each one only settling what the one
+      before it left level:
+        1. numbered as the plain P# ("P#99001", however it is typed): what job.json calls the job;
+        2. already tied to a job folder by Ledger;
+        3. and not to another P#'s folder (a link left on a record that was renumbered since);
+        4. numbered exactly "P#99001", the one form the Crew's status check accepts in
+           pipeline.trackerWO;
+        5. entered first.
+      (Until build 2026.12.23-1 the first in the list won, as a rule the newest: a supplemental added
+      later took over the job's folder, its PDF, FCGA's revisions and the stamp.) */
   function findExisting(wo) {
     const pn = pnOf(wo.projectNumber);
     if (!pn) return null;
-    return Store.all("workOrder").find(w => pnOf(w.projectNumber) === pn) || null;
+    let pool = Store.all("workOrder").filter(w => pnOf(w.projectNumber) === pn);
+    if (pool.length < 2) return pool[0] || null;
+    const elsewhere = w => { const f = folderPN(w.jobFolder); return !!f && f !== pn; };
+    for (const own of [w => Store.plainNumber(w.woNumber) === pn, w => !!(w.intakeKey || w.jobFolder), w => !elsewhere(w), w => w.woNumber === `P#${pn}`]) {
+      const some = pool.filter(own);
+      if (some.length) pool = some;
+    }
+    // (by when it was entered, then by id: the same pick on every device, whatever the order of its list)
+    return pool.reduce((a, b) => {
+      const ta = a.createdAt || "", tb = b.createdAt || "";
+      return tb < ta || (tb === ta && String(b.id) < String(a.id)) ? b : a;
+    });
+  }
+
+  /** job.json says this job is logged under another record than rec, the one its folder goes
+      with: a second work order entered under the job's own Project # had taken the folder over
+      (see findExisting). Returns the name in the stamp and whether another record under this P#
+      carries it, or null where the stamp is to be left as it is.
+      The stamp is put right only where the Crew's status check already has something to report
+      for this job (the stamp reads something other than P#<n>), so that can never add a line to
+      its report. The line goes when rec is numbered exactly P#<n>; when it is not, but the stamp
+      names another record under this P#, the line names the right record from then on. A stamp
+      that already reads P#<n>, a job logged before the stamp named a record, and a record you
+      renamed to anything but exactly P#<n>, with no other one under its old name, are all left
+      alone. */
+  function strayStamp(job, rec, pn) {
+    const p = job.pipeline || {}, under = p.trackerLogged && p.trackerWO;
+    if (!under || !rec.woNumber || under === rec.woNumber || under === `P#${pn}`) return null;
+    const other = Store.all("workOrder").some(w => w.id !== rec.id && pnOf(w.projectNumber) === pn && w.woNumber === under);
+    return other || rec.woNumber === `P#${pn}` ? { under, other } : null;
+  }
+
+  /** Names rec in job.json as the record this job is logged under, and leaves the day it was
+      logged as it is. It stamps the copy on disk now, not the one read when the scan began (the
+      Crew writes job.json too), and only while that still names `under`. True when it took:
+      nothing is said, in the app or in the job's log, until job.json reads back with the new
+      name, or a file that cannot be written would get a log line at every scan. */
+  async function nameRecord(dir, rec, under) {
+    const job = await readJson(dir, "job.json"), p = job && job.pipeline;
+    if (!p || !p.trackerLogged || p.trackerWO !== under) return false;
+    await markLogged(dir, job, p.trackerLogged, rec.woNumber);
+    const after = await readJson(dir, "job.json");
+    return !!(after && after.pipeline && after.pipeline.trackerWO === rec.woNumber);
   }
 
   /** P# → when its work order was deleted in the app, on any device (deletion marks sync, and so
@@ -294,7 +355,7 @@ const Inbox = (() => {
     const wo = job.workOrder || {};
     const key = job.source && job.source.pdfSha256;
     if (!key || !wo.projectNumber) return null;
-    const existing = findExisting(wo);
+    const existing = findExisting(wo), pn = pnOf(wo.projectNumber);
     const now = U.nowISO();
     const stamp = U.fmtDate ? U.fmtDate(U.todayISO()) : U.todayISO();
     /* Changes to a record made here on Ledger's own account are "background" ones: they count as
@@ -302,10 +363,11 @@ const Inbox = (() => {
        not yet here still wins when the two meet, and the next scan applies Ledger's part again. */
     const background = { background: true };
 
-    // Repair: the record is tied to another P#'s job folder. Only the old claim-number
-    // match could do that (it filed P#21688 onto P#21548 and then flipped the record
-    // between the two folders on every scan). Point it back at its own folder, keep
-    // its fields as they are, and don't re-run a revision it already had.
+    // Repair: the record is tied to another P#'s job folder. The old claim-number match did
+    // that (it filed P#21688 onto P#21548 and then flipped the record between the two folders
+    // on every scan), and so does giving a record Ledger had tied another job's Project #.
+    // Point it at its own folder, keep its fields as they are, and don't re-run a revision it
+    // already had.
     if (existing && existing.jobFolder && folderPN(existing.jobFolder) && folderPN(existing.jobFolder) !== pnOf(wo.projectNumber)) {
       const wrong = existing.jobFolder;
       const patch = { intakeKey: key, jobFolder: path };
@@ -314,7 +376,7 @@ const Inbox = (() => {
       if (!Store.canUpdate("workOrder", existing, patch) || !Store.update("workOrder", existing.id, patch, background))
         return warnOnce(path, { kind: "error", label: existing.woNumber, text: "its tax year is locked, so it could not be re-linked to its own job folder" });
       await markLogged(dir, job, now, existing.woNumber);
-      await agentLog(dir, `re-linked ${existing.woNumber} to its own job folder (it had been tied to P#${folderPN(wrong)}'s folder by the claim-number mix-up fixed 2026-09-29)`);
+      await agentLog(dir, `re-linked ${existing.woNumber} to its own job folder (it had been tied to P#${folderPN(wrong)}'s folder)`);
       return { kind: "fixed", label: existing.woNumber, text: `re-linked to its own job folder (was P#${folderPN(wrong)}'s)` };
     }
 
@@ -327,13 +389,22 @@ const Inbox = (() => {
       if (notes !== null) patch.internalNotes = notes;
       if (Object.keys(patch).length && Store.canUpdate("workOrder", existing, patch)) Store.update("workOrder", existing.id, patch, background);
       if (!(job.pipeline && job.pipeline.trackerLogged)) await markLogged(dir, job, now, existing.woNumber);
+      else {
+        // job.json names another record as this job's: name this one, once, and say so (see strayStamp)
+        const stray = strayStamp(job, existing, pn);
+        if (stray && await nameRecord(dir, existing, stray.under)) {
+          await agentLog(dir, `named ${existing.woNumber} in job.json as this job's Tax App record (it said ${stray.under}${stray.other ? ", a second work order under the same Project #" : ""})`);
+          // (with no other record under that name, the folder may never have left this one: a stamp from before you renamed it)
+          return { kind: "fixed", label: existing.woNumber, text: stray.other ? `its job folder is filed under it again (job.json said ${stray.under})` : `job.json now names it as this job's record (it said ${stray.under})` };
+        }
+      }
       return null;
     }
 
     if (!existing) {
       // It was in the tracker, and was deleted there: leave it out. (It used to be back within
       // minutes, as a new job.) Work FCGA has re-sent since then comes in.
-      const pn = pnOf(wo.projectNumber), gone = deletedJobs().get(pn);
+      const gone = deletedJobs().get(pn);
       const resent = gone && (job.revisions || []).some(r => Date.parse(r.at) > Date.parse(gone));
       if (gone && !resent && !wanted.has(pn) && job.pipeline && job.pipeline.trackerLogged) {
         leftOut.push({ pn, label: wo.woNumber || `P#${pn}`, who: wo.insuredName || "", at: gone });
@@ -378,11 +449,19 @@ const Inbox = (() => {
     if (lines.length) patch.internalNotes = [existing.internalNotes, ...lines].filter(Boolean).join("\n");
     Object.assign(patch, { intakeKey: key, jobFolder: path });
     if (!Store.canUpdate("workOrder", existing, patch) || !Store.update("workOrder", existing.id, patch, background)) {
-      // Refused: its tax year is locked. Never announced as applied; noted in the job's log once.
+      // Refused: its tax year is locked. Never announced as applied. Noted in the job's log when
+      // the re-sent work order is first seen (job.json has no trackerLogged): once if job.json
+      // takes the stamp, which is not read back here, so a job.json that cannot be written gets
+      // the line again at every scan. Or once, when job.json still names another record of this
+      // job (see strayStamp; nameRecord reads that stamp back before anything is logged).
       const what = applied.join(", ") || "the work order";
+      const said = `did not apply the FCGA revision to ${existing.woNumber} (${what}): its tax year is locked in the Tax App`;
+      const stray = strayStamp(job, existing, pn);
       if (!(job.pipeline && job.pipeline.trackerLogged)) {
         await markLogged(dir, job, now, existing.woNumber);
-        await agentLog(dir, `did not apply the FCGA revision to ${existing.woNumber} (${what}): its tax year is locked in the Tax App`);
+        await agentLog(dir, said);
+      } else if (stray && await nameRecord(dir, existing, stray.under)) {
+        await agentLog(dir, `${said} (job.json said ${stray.under})`);
       }
       return warnOnce(path, { kind: "error", label: existing.woNumber, text: `FCGA changed ${labels(applied) || "the work order"}, but this job's tax year is locked, so your record was not changed. Unlock the year on the Taxes page, then press Check now` });
     }
@@ -478,7 +557,7 @@ const Inbox = (() => {
     let linked = "";
     if (!blank(data.projectNumber)) {
       const pn = pnOf(data.projectNumber);
-      const wo = pn ? Store.all("workOrder").find(w => pnOf(w.projectNumber) === pn) : null;
+      const wo = pn ? findExisting({ projectNumber: pn }) : null;
       if (wo) {
         vals.workOrderId = wo.id;
         if (wo.clientId) vals.clientId = wo.clientId;
@@ -791,6 +870,11 @@ const Inbox = (() => {
 
   return {
     init, scan, choose, disconnect, supported, addBack,
+    /** The other work orders that carry this one's Project #, as Ledger matches a folder to a record. */
+    sameProject(r) {
+      const pn = pnOf(r && r.projectNumber);
+      return pn ? Store.all("workOrder").filter(w => w.id !== r.id && pnOf(w.projectNumber) === pn) : [];
+    },
     /** The watched folder's name, or null when none is set on this computer. */
     async folderName() { if (!root) root = await loadRoot(); return root ? (root.name || "Work Orders") : null; },
     get last() { return last; },
