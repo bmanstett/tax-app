@@ -291,6 +291,41 @@ scan runs at a time, even with the app open in two windows, so nothing is logged
   and the job's Internal Notes lists the conflict for you to review. The new PDF is
   attached too. When it was re-sent more than once since the last look, every change counts,
   not just the last one. With two work orders under one P#, the changes go to the job's own.
+- **Re-sent, but your record can't take the changes because its tax year is locked** (the
+  job is *Paid*, *Closed* or a *Loss* in a locked year, say, or has a payment logged in one):
+  nothing is applied, the new PDF is not attached yet, and your record stays as it is. Each
+  check lists the job in **Settings → Ledger** with the reason. The year to unlock on the
+  Taxes page is the job's own: the year of its invoice date, or of the date it was assigned
+  when it has no invoice date. (If the job has no invoice date and the re-send itself moves
+  the date assigned into a locked year, that year has to be unlocked too.) The next check
+  then takes the re-sent work order in.
+  - The job's agent log gets one line saying the changes were not applied, and after it
+    `job.json` gets its `trackerLogged` stamp, which here says only that Ledger has seen the
+    re-sent work order, not that your record took it.
+  - The line goes in once for each re-sent PDF that Ledger finds with `job.json` unstamped.
+    Ledger keeps a list in this browser (project number and the PDF's hash) of the ones it
+    has noted, so a `job.json` that can't be stamped (another program has it open, say) is
+    tried again at every check without the line going in again. (In builds 2026.12.21-1 to
+    2026.12.23-1 the line went in again at every such check.)
+  - The stamp goes into `job.json` only if the file still reads as it did when that check
+    began. One that another program has changed in the meantime is stamped at the next check.
+    A change that lands in the instant between Ledger's second look and its own write can
+    still be lost.
+  - If the log can't be read or written at that moment, the line and the stamp both wait for
+    a later check. Until then the Crew's status check can list the job as not yet in the Tax
+    App.
+  - While `job.json` is still unstamped, the line can go in once more where that list is not
+    there to stop it: in another browser or browser profile; after the browser's stored data
+    for the app is cleared; each time the app is opened in a browser that won't keep the
+    list; at the first check after updating, for a re-send an earlier build had already
+    logged; and if the app is closed in the instant between writing the line and noting it.
+    A window still running build 2026.12.21-1, 2026.12.22-1 or 2026.12.23-1 goes on adding
+    the line at each of its checks until `job.json` is stamped.
+  - If FCGA sends again a PDF identical to one still on Ledger's list for that job,
+    `job.json` is stamped and no new line goes in.
+  - If another agent's write later drops Ledger's line from the log, Ledger does not put it
+    back. A stamp dropped with it is restored; a new line goes in only where Ledger's list
+    is not there to stop it.
 - **You deleted the job in the app:** it stays deleted. **Settings → Ledger** lists it with an
   **Add it back** button; it also comes back if FCGA re-sends the work order. If another work
   order still carries its P#, the job folder goes with that one instead, and the job is not
@@ -300,9 +335,11 @@ scan runs at a time, even with the app open in two windows, so nothing is logged
 - **A sync under way goes first**, so a job already entered on the phone isn't added a second time.
 - **Afterwards:** stamps `pipeline.trackerLogged` and `pipeline.trackerWO` (the record it
   logged the job under) in `job.json`, so the agents can confirm the tracker is current and
-  the job went in under its own P#. Whenever Ledger files a folder (a new job, a re-sent work
-  order, a work order tied to the folder for the first time), `trackerWO` is the Work Order #
-  of the work order the folder went with.
+  the job went in under its own P#. (A re-sent work order that a locked tax year kept out of
+  your record is stamped too, once Ledger has put its line in the agent log; see above.)
+  Whenever Ledger files a folder (a new job, a re-sent work order, a work order tied to the
+  folder for the first time), `trackerWO` is the Work Order # of the work order the folder
+  went with.
 - **A stamp under the wrong work order:** if `trackerWO` names another work order under the
   job's P# (as it does where one had taken the job's folder over; see *Two work orders under
   one P#*), Ledger puts the right one there at the next check at which it can write
@@ -317,7 +354,15 @@ scan runs at a time, even with the app open in two windows, so nothing is logged
   own work order `job.json` can go on reading `P#xxxxx` until FCGA re-sends the work order.
 - **Job moved:** when Patti moves a job folder, the record's `jobFolder` follows it.
 - **Agent log:** adds a line to the job's `00_Agent Log.md`, so the job folder shows what
-  Ledger did alongside the other agents.
+  Ledger did alongside the other agents. Ledger writes the log back whole with its line
+  added. A log it can't read at that moment (it looks twice) is left as it is, and that line
+  is not written, then or later (only the locked-year line above, for a `job.json` that has
+  no stamp yet, is tried again). A new log is started only where the second look finds none,
+  and not over a file that Ledger finds holding something; a log that is there and empty (or
+  holds only white space) gets its heading. A line another agent adds, or a log another
+  agent starts or writes afresh, in the moment between Ledger's last look and its write is
+  still lost. (Up to and including build 2026.12.23-1 any failed read counted as no log yet,
+  and Ledger's line could then replace what the other agents had written.)
 - **Scanned already:** nothing happens, apart from following a moved folder, clearing repeated
   *FCGA revision* lines out of the job's Internal Notes, stamping a `job.json` that has no
   `trackerLogged`, and correcting a stamp as described above. Records carry `intakeKey` (the
@@ -331,14 +376,14 @@ The same scan logs expenses. The Crew saves the receipt into `Work Orders\CYxx\R
 ```json
 {
   "schema": "ledger-expense/1",
-  "intakeKey": "walmart-order-2000153-80159274",
+  "intakeKey": "walmart-order-1234567-12345678",
   "receipt": "Monitor.pdf",
   "projectNumber": "",
   "expense": {
-    "date": "2026-09-20", "vendor": "Walmart.com", "amount": 1566.19,
+    "date": "2026-09-15", "vendor": "Walmart.com", "amount": 1200.00,
     "paymentMethod": "Credit Card", "category": "Computer Equipment",
-    "subcategory": "Dell UltraSharp U4025QW monitor", "businessPurpose": "…",
-    "sourceRef": "AMEX ending 1003 · Walmart order #2000153-80159274", "notes": "…"
+    "subcategory": "Ultrawide monitor", "businessPurpose": "…",
+    "sourceRef": "Card ending 0000 · Walmart order #1234567-12345678", "notes": "…"
   }
 }
 ```
@@ -373,13 +418,13 @@ at 100%. The Crew saves each bill into `Work Orders\CYxx\Receipts\Home Office\` 
 ```json
 {
   "schema": "ledger-office-bill/1",
-  "intakeKey": "dominion-bill-2026-10-02",
+  "intakeKey": "dominion-bill-2026-10-05",
   "accountId": "dominion", "kind": "bill", "cycle": "2026-10",
-  "receipt": "2026-10-02 Dominion Energy - electric bill.pdf",
+  "receipt": "2026-10-05 Dominion Energy - electric bill.pdf",
   "bill": {
-    "date": "2026-10-02", "utility": "Dominion Energy", "service": "Electric", "amount": 247.97,
-    "billMonth": "2026-10", "dueDate": "2026-10-27", "account": "ending 3351",
-    "property": "…", "paymentNote": "Paid Oct 2, 2026: …", "sourceRef": "…", "notes": "…"
+    "date": "2026-10-05", "utility": "Dominion Energy", "service": "Electric", "amount": 150.00,
+    "billMonth": "2026-10", "dueDate": "2026-10-28", "account": "ending 0000",
+    "property": "…", "paymentNote": "Paid Oct 5, 2026: …", "sourceRef": "…", "notes": "…"
   }
 }
 ```
@@ -523,7 +568,7 @@ the desktop.
 `js/version.js` holds the build stamp, and it's the only place to bump it:
 
 ```js
-const APP_BUILD = { version: "2026.12.23-1", notes: "What changed." };
+const APP_BUILD = { version: "2026.12.23-2", notes: "What changed." };
 ```
 
 Bump it, then `git push` — that's the deploy. Every open copy of the app re-fetches that file in

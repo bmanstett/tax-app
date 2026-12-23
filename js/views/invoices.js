@@ -973,7 +973,7 @@ const Invoices = (() => {
   /** Next free INV-<year>-NNN for this calendar year: one past the highest already used in it
       (each year starts again at 001). */
   function nextNumber(yr = new Date().getFullYear()) {
-    // (four digits at most: "INV-2026-21688" is a P number, not a place in the sequence)
+    // (four digits at most: "INV-2026-99001" is a P number, not a place in the sequence)
     const used = Store.state.invoices.map(i => new RegExp(`^INV-${yr}-(\\d{1,4})$`, "i").exec(String(i.invoiceNumber || "").trim())).filter(Boolean);
     return `INV-${yr}-${String(Math.max(0, ...used.map(x => Number(x[1]))) + 1).padStart(3, "0")}`;
   }

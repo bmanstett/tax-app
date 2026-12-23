@@ -124,20 +124,38 @@ const Inbox = (() => {
     } catch (e) { return null; }
   }
 
-  /** One line in the job's "00_Agent Log.md" (shared with Dispatch, Recon, Scribe, …). */
+  /** One line in the job's "00_Agent Log.md" (shared with Dispatch, Recon, Scribe, …). Resolves
+      to whether the line went in. The log is written back whole with the line added, so a log
+      that is there but cannot be read just now is left as it is, and the line is not written.
+      A read that fails is tried once more, whatever went wrong. A new log is started only where
+      the second look finds none, and not over a file that turns out to hold something after
+      all; a log that is there and empty (or holds only white space) gets its heading. What
+      another program writes to the log between Ledger's last look and its own write is still
+      replaced. (Up to and including build 2026.12.23-1 any failed read counted as no log yet,
+      and the line could then replace every agent's lines.) */
   async function agentLog(dir, text) {
     try {
-      let prior = "";
-      try { prior = await (await (await dir.getFileHandle("00_Agent Log.md")).getFile()).text(); } catch (e) { prior = "# Agent log\r\n\r\n"; }
+      let prior = null, none = false;
+      for (let again = 0; prior === null; again++) {
+        try { prior = await (await (await dir.getFileHandle("00_Agent Log.md")).getFile()).text(); }
+        catch (e) {
+          if (!again) continue;                              // look once more, whatever went wrong
+          if (!(e && e.name === "NotFoundError")) throw e;   // it is there and cannot be read: leave it
+          none = true; prior = "";
+        }
+      }
+      if (!prior.trim()) prior = "# Agent log\r\n\r\n";    // no log yet, or an empty one: it begins with its heading
       const d = new Date();
       const p2 = n => String(n).padStart(2, "0");
       const stamp = `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`;
       const line = `- ${stamp} \u00b7 **Ledger** \u00b7 ${text}\r\n`;
       const fh = await dir.getFileHandle("00_Agent Log.md", { create: true });
+      if (none && (await fh.getFile()).size) throw new Error("the agent log is there after all");
       const w = await fh.createWritable();
       await w.write(prior + (prior.endsWith("\n") ? "" : "\r\n") + line);
       await w.close();
-    } catch (e) { console.warn("Ledger: could not write the agent log", e); }
+      return true;
+    } catch (e) { console.warn("Ledger: could not read or write the agent log", e); return false; }
   }
 
   /** Stamps job.json: when Ledger logged the job, and under which tracker record
@@ -152,16 +170,33 @@ const Inbox = (() => {
     } catch (e) { console.warn("Inbox: could not stamp job.json", e); }
   }
 
+  /* ---------- re-sent work orders already noted as not applied ----------
+     A re-sent work order that a locked tax year keeps out of your record gets one line in the
+     job's agent log (see applyJob). What remembers that the line is in is this list, kept in
+     this browser: the Project # and the PDF's hash of each, the newest 200. It is not part of
+     the books and does not sync. job.json's stamp cannot be what remembers it, because the stamp
+     may not go in: while job.json could not be written (another program had it open, it was
+     read-only), the log got the line again at every scan (builds 2026.12.21-1 to 2026.12.23-1).
+     Where the browser will not keep the list, it holds until the app is closed or reloaded. */
+  const NOTED_KEY = "anstett_ledger_noted";
+  const notedNow = new Set();
+  const notedList = () => { try { const v = JSON.parse(localStorage.getItem(NOTED_KEY)); return Array.isArray(v) ? v : []; } catch (e) { return []; } };
+  const wasNoted = k => notedNow.has(k) || notedList().includes(k);
+  function noteIt(k) {
+    notedNow.add(k);
+    try { localStorage.setItem(NOTED_KEY, JSON.stringify(notedList().filter(x => x !== k).concat(k).slice(-200))); } catch (e) { /* full, or not allowed: this session only */ }
+  }
+
   /* ---------- record helpers ---------- */
-  /** "21688", "P#21688", 21688 → "21688"; "" when there is no number. */
+  /** "99001", "P#99001", 99001 → "99001"; "" when there is no number. */
   const pnOf = v => (String(v ?? "").match(/\d+/) || [""])[0];
-  /** The P# in a job-folder path: "CY26/Complete/P#21548_Supplment for P#21008" → "21548". */
+  /** The P# in a job-folder path: "CY26/Complete/P#99002_Supplement for P#99003" → "99002". */
   const folderPN = p => { const m = /^P#\s*(\d+)/i.exec(String(p || "").split("/").pop()); return m ? m[1] : ""; };
 
   /** The tracker record for this work order: same project number, nothing else.
       Never by claim number: FCGA opens a new P# for every assignment, including a
       supplement or a third report on the same claim, and each is its own work order.
-      (Before 2026-09-29 a claim-number match filed P#21688 onto P#21548.)
+      (Before 2026-09-29 a claim-number match filed one job onto another job's record.)
       When several records carry the number (a "- Supplemental" entered under the job's own
       Project #, a job that got in twice), the folder goes with the job's own record, not with
       whichever comes first in the list. These tests in turn, each one only settling what the one
@@ -364,8 +399,8 @@ const Inbox = (() => {
     const background = { background: true };
 
     // Repair: the record is tied to another P#'s job folder. The old claim-number match did
-    // that (it filed P#21688 onto P#21548 and then flipped the record between the two folders
-    // on every scan), and so does giving a record Ledger had tied another job's Project #.
+    // that (it filed one job onto another's record and then flipped the record between the two
+    // folders on every scan), and so does giving a record Ledger had tied another job's Project #.
     // Point it at its own folder, keep its fields as they are, and don't re-run a revision it
     // already had.
     if (existing && existing.jobFolder && folderPN(existing.jobFolder) && folderPN(existing.jobFolder) !== pnOf(wo.projectNumber)) {
@@ -449,17 +484,27 @@ const Inbox = (() => {
     if (lines.length) patch.internalNotes = [existing.internalNotes, ...lines].filter(Boolean).join("\n");
     Object.assign(patch, { intakeKey: key, jobFolder: path });
     if (!Store.canUpdate("workOrder", existing, patch) || !Store.update("workOrder", existing.id, patch, background)) {
-      // Refused: its tax year is locked. Never announced as applied. Noted in the job's log when
-      // the re-sent work order is first seen (job.json has no trackerLogged): once if job.json
-      // takes the stamp, which is not read back here, so a job.json that cannot be written gets
-      // the line again at every scan. Or once, when job.json still names another record of this
-      // job (see strayStamp; nameRecord reads that stamp back before anything is logged).
+      // Refused: its tax year is locked. Never announced as applied. The job's log gets one line
+      // saying so for each re-sent PDF: when it is first seen (job.json has no trackerLogged),
+      // and then job.json gets its stamp; or when job.json still names another record of this
+      // job and takes the right name (see strayStamp).
+      // In the first case the line and the stamp go into two files, and either may refuse the
+      // write. The line comes first and the stamp only once the line is in, so a log that cannot
+      // be written just now gets its line at a later scan. While job.json has no stamp, it is
+      // the list in this browser that keeps the line from going in twice (see wasNoted): a
+      // job.json that cannot be written is tried again at every scan, without another line.
+      // Once the stamp is in, the stamp does. The stamp goes in only where job.json still reads
+      // as this scan read it: writing the log takes a moment and the Crew writes job.json too,
+      // so one that has changed by then is left for the next scan. (A change made in the instant
+      // between that second look and Ledger's own write is still overwritten, as before.) The
+      // notice in the app waits for neither file.
       const what = applied.join(", ") || "the work order";
       const said = `did not apply the FCGA revision to ${existing.woNumber} (${what}): its tax year is locked in the Tax App`;
       const stray = strayStamp(job, existing, pn);
       if (!(job.pipeline && job.pipeline.trackerLogged)) {
-        await markLogged(dir, job, now, existing.woNumber);
-        await agentLog(dir, said);
+        const resend = `${pn}|${key}`;   // this job's P# and this PDF's hash
+        if (!wasNoted(resend) && await agentLog(dir, said)) noteIt(resend);
+        if (wasNoted(resend) && JSON.stringify(await readJson(dir, "job.json")) === JSON.stringify(job)) await markLogged(dir, job, now, existing.woNumber);
       } else if (stray && await nameRecord(dir, existing, stray.under)) {
         await agentLog(dir, `${said} (job.json said ${stray.under})`);
       }

@@ -764,8 +764,8 @@ const Store = (() => {
       survives reloads and syncs to the other devices. */
   function dupeKey(ids) { return [...ids].sort().join("~"); }
 
-  /* A number without its dressing: "21688" for "P#21688", "P 21688" or 21688; anything longer
-     ("P#21688-S1", "WO-2026-014") is a number of its own and stays as typed, in lower case. */
+  /* A number without its dressing: "99001" for "P#99001", "P 99001" or 99001; anything longer
+     ("P#99001-S1", "WO-2026-014") is a number of its own and stays as typed, in lower case. */
   function plainNumber(v) {
     const s = String(v ?? "").trim(), m = /^(?:P\s*#?\s*)?(\d+)$/i.exec(s);
     return m ? m[1] : s.toLowerCase();
@@ -774,7 +774,7 @@ const Store = (() => {
   function jobNumber(w) { return plainNumber(w.woNumber) || plainNumber(w.projectNumber); }
 
   /** Which job a record is for: its linked work order (an income entry's can come through its
-      invoice), else the one named in the record itself — "P#21688", "project 21688", or one of
+      invoice), else the one named in the record itself — "P#99001", "project 99001", or one of
       your WO numbers. "" when nothing says, or when it names several. */
   function jobOf(type, r) {
     const w = type === "income" ? incomeWorkOrder(r) : get("workOrder", r.workOrderId);
