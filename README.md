@@ -272,6 +272,16 @@ scan runs at a time, even with the app open in two windows, so nothing is logged
   new P# on a claim you already have is always its own work order. The claim number is never
   used to match. A P# found in two job folders is left alone (and flagged once) until there
   is one.
+- **Two work orders under one P#:** when you enter a second work order under a job's own
+  project number (a `P#xxxxx - Supplemental` for more work on it), the job folder stays with
+  the job's own work order: the one whose Work Order # is just the P#. If none is, or more
+  than one is, it is one Ledger has already filed (among those, one filed with this job's
+  folder before one filed with another job's), then the one numbered exactly `P#xxxxx`, then
+  the one entered first. FCGA's changes, the work-order PDF, the `job.json` stamp and the
+  Crew's expenses for that P# go to that work order, and the other one is not changed. (If
+  you rename the job's own work order, say to `P#xxxxx - Roof`, and later enter another one
+  numbered `P#xxxxx`, the folder goes to the new one.) Before build 2026.12.23-1 the folder
+  went to whichever came first in the list, as a rule the work order entered last.
 - **New project number:** adds the work order as *New*, sets FCGA as the client, fills in
   your office state, field-work split and PE number, and attaches the work-order PDF. The
   app then asks how you'll get to that job — **IRS mileage or expenses** (its own question,
@@ -280,20 +290,38 @@ scan runs at a time, even with the app open in two windows, so nothing is logged
   where your record still has the old value. Anything you edited yourself is left alone,
   and the job's Internal Notes lists the conflict for you to review. The new PDF is
   attached too. When it was re-sent more than once since the last look, every change counts,
-  not just the last one.
+  not just the last one. With two work orders under one P#, the changes go to the job's own.
 - **You deleted the job in the app:** it stays deleted. **Settings → Ledger** lists it with an
-  **Add it back** button; it also comes back if FCGA re-sends the work order.
+  **Add it back** button; it also comes back if FCGA re-sends the work order. If another work
+  order still carries its P#, the job folder goes with that one instead, and the job is not
+  listed.
 - **Something it can't take** (a locked year, a P# in two folders, an expense file with a mistake)
   is listed with the reason in **Settings → Ledger** until it's sorted out.
 - **A sync under way goes first**, so a job already entered on the phone isn't added a second time.
 - **Afterwards:** stamps `pipeline.trackerLogged` and `pipeline.trackerWO` (the record it
   logged the job under) in `job.json`, so the agents can confirm the tracker is current and
-  the job went in under its own P#.
+  the job went in under its own P#. Whenever Ledger files a folder (a new job, a re-sent work
+  order, a work order tied to the folder for the first time), `trackerWO` is the Work Order #
+  of the work order the folder went with.
+- **A stamp under the wrong work order:** if `trackerWO` names another work order under the
+  job's P# (as it does where one had taken the job's folder over; see *Two work orders under
+  one P#*), Ledger puts the right one there at the next check at which it can write
+  `job.json`. When that is all it has to do for the job, it leaves `trackerLogged` as it was
+  and adds a line to the agent log; when the job's own work order is also brought up to date
+  at that check (FCGA's changes or the work-order PDF had gone to the other one), the job is
+  stamped and logged as after any re-sent work order, with the time of that check. If you
+  have since deleted or renamed the work order the stamp names (or it reads an earlier number
+  of the job's own), the stamp is put right the same way when the job's own work order is
+  numbered exactly `P#xxxxx`; when it is not, it can stay until FCGA re-sends the work order.
+  A stamp that already reads `P#xxxxx` is not corrected this way, so after you delete a job's
+  own work order `job.json` can go on reading `P#xxxxx` until FCGA re-sends the work order.
 - **Job moved:** when Patti moves a job folder, the record's `jobFolder` follows it.
 - **Agent log:** adds a line to the job's `00_Agent Log.md`, so the job folder shows what
   Ledger did alongside the other agents.
-- **Scanned already:** nothing happens. Records carry `intakeKey` (the PDF's hash) and
-  `jobFolder`.
+- **Scanned already:** nothing happens, apart from following a moved folder, clearing repeated
+  *FCGA revision* lines out of the job's Internal Notes, stamping a `job.json` that has no
+  `trackerLogged`, and correcting a stamp as described above. Records carry `intakeKey` (the
+  PDF's hash) and `jobFolder`.
 
 ### Expenses the Crew files
 
@@ -325,7 +353,8 @@ The same scan logs expenses. The Crew saves the receipt into `Work Orders\CYxx\R
   status set to *Attached*. If the file isn't there yet, the expense waits for it. Leave
   `receipt` out when there isn't one, and the expense goes in as *No receipt*.
 - **Job:** `projectNumber` (optional) links the expense to that work order, e.g. parking on
-  an inspection.
+  an inspection. With two work orders under one P#, it goes to the job's own; change it in
+  the app if it belongs to the other.
 - **Afterwards:** writes `"ledger": { "loggedAt", "expenseId" }` into the file. A stamped
   file is never read again, and an expense with the same `intakeKey` is never added twice,
   even if the stamp couldn't be written. The expense carries `intakeKey` and `intakeFile`.
@@ -494,7 +523,7 @@ the desktop.
 `js/version.js` holds the build stamp, and it's the only place to bump it:
 
 ```js
-const APP_BUILD = { version: "2026.12.22-1", notes: "What changed." };
+const APP_BUILD = { version: "2026.12.23-1", notes: "What changed." };
 ```
 
 Bump it, then `git push` — that's the deploy. Every open copy of the app re-fetches that file in

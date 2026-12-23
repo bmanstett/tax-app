@@ -560,9 +560,13 @@ const WO = (() => {
       deleteNote: r => {
         const L = linked(r), n = (list, one, many) => (list.length ? `${list.length} ${list.length > 1 ? many || one + "s" : one}` : "");
         const kept = [n(L.invoices, "invoice"), n(L.income, "income entry", "income entries"), n(L.expenses, "expense"), n(L.mileage, "trip"), n(L.receipts, "receipt")].filter(Boolean);
+        // (while another work order carries its Project #, Ledger files the folder under that one and offers no "Add it back")
+        const shared = Inbox.sameProject(r).length > 0;
         return [
           kept.length ? `It has ${kept.join(", ")} linked. They stay on the books, but no longer say which job they were for.` : "",
-          r.jobFolder || r.intakeKey ? "Its job folder isn't touched, and Ledger won't add it back by itself. To bring it back, use Settings → Ledger → Add it back on your computer." : "",
+          !(r.jobFolder || r.intakeKey) ? ""
+            : shared ? "Its job folder isn't touched. Another work order carries this Project #, so Ledger files the folder under that one."
+            : "Its job folder isn't touched, and Ledger won't add it back by itself. To bring it back, use Settings → Ledger → Add it back on your computer.",
         ].filter(Boolean).join(" ");
       },
     });

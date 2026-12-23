@@ -245,10 +245,13 @@ const ImportWO = (() => {
 
     // Duplicate check, by work order (P) number. One claim can bring several jobs, each with its
     // own P#, so a matching claim number only counts when one of the two has no P# to go by.
+    // (A record numbered as the plain P# is named before one that only shares its Project #,
+    // such as a "- Supplemental": the question is whether this job is on file.)
     const numbers = w => [w.woNumber, w.projectNumber].map(Store.plainNumber).filter(Boolean);
-    const mine = numbers(presets);
-    const dup = Store.all("workOrder").find(w => numbers(w).some(n => mine.includes(n))) ||
-      (presets.claimNumber && Store.all("workOrder").find(w => w.claimNumber === presets.claimNumber && !(mine.length && numbers(w).length)));
+    const mine = numbers(presets), all = Store.all("workOrder");
+    const dup = all.find(w => mine.includes(Store.plainNumber(w.woNumber))) ||
+      all.find(w => numbers(w).some(n => mine.includes(n))) ||
+      (presets.claimNumber && all.find(w => w.claimNumber === presets.claimNumber && !(mine.length && numbers(w).length)));
     if (dup) {
       const ok = await UI.confirm("Already on file?",
         `<strong>${U.escapeHtml(dup.woNumber || dup.projectNumber || "A job with this claim number")}</strong> is already in your work orders (${U.escapeHtml(dup.status)}). Import this one as well?`,
