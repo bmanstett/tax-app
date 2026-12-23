@@ -331,14 +331,14 @@ The same scan logs expenses. The Crew saves the receipt into `Work Orders\CYxx\R
 ```json
 {
   "schema": "ledger-expense/1",
-  "intakeKey": "walmart-order-2000153-80159274",
+  "intakeKey": "walmart-order-1234567-12345678",
   "receipt": "Monitor.pdf",
   "projectNumber": "",
   "expense": {
-    "date": "2026-09-20", "vendor": "Walmart.com", "amount": 1566.19,
+    "date": "2026-09-15", "vendor": "Walmart.com", "amount": 1200.00,
     "paymentMethod": "Credit Card", "category": "Computer Equipment",
-    "subcategory": "Dell UltraSharp U4025QW monitor", "businessPurpose": "…",
-    "sourceRef": "AMEX ending 1003 · Walmart order #2000153-80159274", "notes": "…"
+    "subcategory": "Ultrawide monitor", "businessPurpose": "…",
+    "sourceRef": "Card ending 0000 · Walmart order #1234567-12345678", "notes": "…"
   }
 }
 ```
@@ -373,13 +373,13 @@ at 100%. The Crew saves each bill into `Work Orders\CYxx\Receipts\Home Office\` 
 ```json
 {
   "schema": "ledger-office-bill/1",
-  "intakeKey": "dominion-bill-2026-10-02",
+  "intakeKey": "dominion-bill-2026-10-05",
   "accountId": "dominion", "kind": "bill", "cycle": "2026-10",
-  "receipt": "2026-10-02 Dominion Energy - electric bill.pdf",
+  "receipt": "2026-10-05 Dominion Energy - electric bill.pdf",
   "bill": {
-    "date": "2026-10-02", "utility": "Dominion Energy", "service": "Electric", "amount": 247.97,
-    "billMonth": "2026-10", "dueDate": "2026-10-27", "account": "ending 3351",
-    "property": "…", "paymentNote": "Paid Oct 2, 2026: …", "sourceRef": "…", "notes": "…"
+    "date": "2026-10-05", "utility": "Dominion Energy", "service": "Electric", "amount": 150.00,
+    "billMonth": "2026-10", "dueDate": "2026-10-28", "account": "ending 0000",
+    "property": "…", "paymentNote": "Paid Oct 5, 2026: …", "sourceRef": "…", "notes": "…"
   }
 }
 ```

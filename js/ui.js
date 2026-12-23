@@ -649,7 +649,7 @@ const UI = (() => {
 
   /* ================= Number row for the phone keyboard ================= */
   /* iOS keeps the digits on a second keyboard layer, so searching for a work
-     order or claim number ("21688") meant 123 → one digit → back to letters,
+     order or claim number ("99001") meant 123 → one digit → back to letters,
      for every digit. This is a fixed row of digit keys that sits just above
      the on-screen keyboard while a list's search box has focus — touch
      screens only, like a navigation app's keypad — so numbers are always one

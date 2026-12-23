@@ -153,15 +153,15 @@ const Inbox = (() => {
   }
 
   /* ---------- record helpers ---------- */
-  /** "21688", "P#21688", 21688 → "21688"; "" when there is no number. */
+  /** "99001", "P#99001", 99001 → "99001"; "" when there is no number. */
   const pnOf = v => (String(v ?? "").match(/\d+/) || [""])[0];
-  /** The P# in a job-folder path: "CY26/Complete/P#21548_Supplment for P#21008" → "21548". */
+  /** The P# in a job-folder path: "CY26/Complete/P#99002_Supplement for P#99003" → "99002". */
   const folderPN = p => { const m = /^P#\s*(\d+)/i.exec(String(p || "").split("/").pop()); return m ? m[1] : ""; };
 
   /** The tracker record for this work order: same project number, nothing else.
       Never by claim number: FCGA opens a new P# for every assignment, including a
       supplement or a third report on the same claim, and each is its own work order.
-      (Before 2026-09-29 a claim-number match filed P#21688 onto P#21548.)
+      (Before 2026-09-29 a claim-number match filed one job onto another job's record.)
       When several records carry the number (a "- Supplemental" entered under the job's own
       Project #, a job that got in twice), the folder goes with the job's own record, not with
       whichever comes first in the list. These tests in turn, each one only settling what the one
@@ -364,8 +364,8 @@ const Inbox = (() => {
     const background = { background: true };
 
     // Repair: the record is tied to another P#'s job folder. The old claim-number match did
-    // that (it filed P#21688 onto P#21548 and then flipped the record between the two folders
-    // on every scan), and so does giving a record Ledger had tied another job's Project #.
+    // that (it filed one job onto another's record and then flipped the record between the two
+    // folders on every scan), and so does giving a record Ledger had tied another job's Project #.
     // Point it at its own folder, keep its fields as they are, and don't re-run a revision it
     // already had.
     if (existing && existing.jobFolder && folderPN(existing.jobFolder) && folderPN(existing.jobFolder) !== pnOf(wo.projectNumber)) {

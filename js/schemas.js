@@ -253,7 +253,7 @@ SCHEMA.fields = {};
 /* ---------- Work Order ---------- */
 SCHEMA.fields.workOrder = [
   F("_s1", "Assignment", "section"),
-  F("woNumber", "Work Order #", "text", { required: true, placeholder: "e.g. P#21688" }),
+  F("woNumber", "Work Order #", "text", { required: true, placeholder: "e.g. P#99001" }),
   F("projectNumber", "Project #", "text"),
   F("dateAssigned", "Date Assigned", "date", { default: () => U.todayISO() }),
   F("status", "Status", "select", { options: SCHEMA.workOrderStatuses.map(s => s.value), default: "New", required: true }),
